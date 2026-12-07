@@ -5,6 +5,7 @@ use std::path::Path;
 use lore::remote::command::LoreCommand;
 use lore_desktop::worker::Change;
 use lore_desktop::worker::change_command;
+use lore_desktop::worker::start_revision;
 
 fn stage_paths(command: Option<LoreCommand>) -> Vec<String> {
     let Some(LoreCommand::FileStage(args)) = command else {
@@ -52,6 +53,41 @@ fn resolving_conflicts_names_each_path_absolutely() {
     };
     assert_eq!(args.branch.as_str(), "feature");
     assert_eq!(args.no_commit, 0);
+}
+
+#[test]
+fn create_names_the_repository_and_clone_carries_its_choices() {
+    let Some(LoreCommand::RepositoryCreate(args)) =
+        change_command("/work/game", Change::CreateLocal("game".to_owned()))
+    else {
+        panic!("not a create command");
+    };
+    assert_eq!(args.repository_url.as_str(), "game");
+
+    let Some(LoreCommand::RepositoryClone(args)) = change_command(
+        "/work/game",
+        Change::Clone {
+            url: "lore://h:41337/game".to_owned(),
+            start_from: "feature".to_owned(),
+            view: String::new(),
+        },
+    ) else {
+        panic!("not a clone command");
+    };
+    assert_eq!(args.repository_url.as_str(), "lore://h:41337/game");
+    assert_eq!(args.revision.as_str(), "feature@latest");
+    assert_eq!(args.view.as_str(), "");
+}
+
+#[test]
+fn a_clone_starts_from_a_branch_name_hash_or_specifier() {
+    let hash = "ab".repeat(32);
+    assert_eq!(start_revision(""), "");
+    assert_eq!(start_revision(" feature "), "feature@latest");
+    assert_eq!(start_revision(&hash), hash);
+    assert_eq!(start_revision("main@3"), "main@3");
+    // Too short to be a full hash, so it names a branch.
+    assert_eq!(start_revision("abcdef"), "abcdef@latest");
 }
 
 #[test]

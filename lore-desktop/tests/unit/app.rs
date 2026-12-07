@@ -6,6 +6,7 @@ use std::time::Instant;
 use eframe::egui;
 use lore::interface::LoreFileAction;
 use lore_desktop::app::LoreDesktop;
+use lore_desktop::library::Library;
 use lore_desktop::status::FileRow;
 use lore_desktop::status::Section;
 use lore_desktop::status::StatusMessage;
@@ -99,6 +100,21 @@ fn draw(app: &mut LoreDesktop, frames: u32) -> (usize, Duration) {
         shapes = frame();
     }
     (shapes, start.elapsed() / frames)
+}
+
+#[test]
+fn an_empty_tab_draws_the_home_page_with_the_library() {
+    let mut library = Library::default();
+    library.opened("/w/game");
+    library
+        .add_remote("Team", "lores://lore.example.com")
+        .unwrap();
+    let mut app = LoreDesktop::new(Vec::new(), None).with_library(library);
+    let (shapes, _) = draw(&mut app, 1);
+    assert!(shapes > 0);
+    // Drawing the page neither opens a repository nor forgets one.
+    assert!(app.open_paths().is_empty());
+    assert_eq!(app.library.recent, ["/w/game"]);
 }
 
 #[test]

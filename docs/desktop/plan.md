@@ -77,6 +77,39 @@ This fork is for personal use: no upstream review, sign-off or LEP acceptance ga
       `docs/how-to/build-and-run-the-desktop-client.md`,
       `docs/tutorials/work-in-the-desktop-client.md` and `docs/release-notes/desktop-client.md`.
 
+## Phase 6 — Parity with Epic's client
+
+Epic published its own open source client, [EpicGames/lore-desktop](https://github.com/EpicGames/lore-desktop)
+(Electron, React and TypeScript on `@lore-vcs/sdk`). This phase brings ours to its level; later
+phases go past it. Ours already has what it lacks: a locks view, live updates from notifications,
+million-row lists, and one native binary. In build order, foundations first:
+
+- [x] Repositories home: the repositories you've opened, create a local-only repository, add an
+      existing one, named remotes with their repositories listed, and clone (server, repository,
+      location, view, start from). An empty tab is the home page; the repositories opened before
+      and the remotes are kept with the open tabs. Start from takes a branch name or a revision.
+      A failed list offers Sign in. No Cancel clone: the library can't cancel a call. Checked by
+      hand against a local `loreserver`: create local and commit, list a server, clone a branch.
+- [ ] File browser: a tree with change icons, a dot on folders holding changes, a modified-only
+      filter; previews of text (with its changes inline), Markdown (rendered or code) and images;
+      type and size for other binaries.
+- [ ] Commit view: checkboxes per file and folder, Stage all / Unstage all / Revert all, a Summary
+      (up to 72 characters) and a Description, and a button naming the branch.
+- [ ] Revisions: another branch's history through a branch selector, descriptions expanded in
+      place, "You" for your own revisions, and sync to a chosen revision.
+- [ ] Branches: a parent branch and name rules on create, a branch switcher in the toolbar that
+      waits while files are staged, a conflict check before a merge is confirmed, and tags for
+      the default, current, local and remote branches.
+- [ ] Conflicts: a three-way editor (Current, Base, Incoming, Result) that accepts either side per
+      block, takes edits, and marks the file resolved; binary files picked side by side; several
+      files resolved or unresolved at once.
+- [ ] Server: Sync and Push off for a local-only repository, force sync and force push behind a
+      confirmation, edit the repository view, and a signed-out banner with Sign in.
+- [ ] Watch the working tree and scan on its own after a save; Add to ignore from the tree.
+- [ ] Branch graph.
+- [ ] Installers per platform, and updates.
+- [ ] Extensions: decide what plays the part of Epic's plugins in a native client.
+
 ## Each change
 
 Follow the repo's code standards: tests in `tests/unit/`, `cargo clippy --all-targets -- -D warnings --no-deps`.

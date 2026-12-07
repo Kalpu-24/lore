@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-License-Identifier: MIT
+//! What the client knows across its tabs: the repositories opened before, and the servers added
+//! as remotes. Both are kept in the per-user storage with the open tabs.
+
+use std::path::Path;
+
+/// How many repositories the home page lists as opened before.
+pub const RECENT_LIMIT: usize = 20;
+
+/// The URL schemes a remote may use.
+const SCHEMES: [&str; 4] = ["lores://", "lore://", "grpcs://", "grpc://"];
+
+/// A Lore server the user added, by a name of their choosing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub name: String,
+    /// The server's URL: a scheme and a host, such as `lores://lore.example.com`.
+    pub url: String,
+}
+
+/// The repositories opened before, newest first, and the remotes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Library {
+    pub recent: Vec<String>,
+    pub remotes: Vec<Remote>,
+}
+
+impl Library {
+    /// Notes `path` as the repository opened last.
+    pub fn opened(&mut self, path: &str) {
+        self.recent.retain(|recent| recent != path);
+        self.recent.insert(0, path.to_owned());
+        self.recent.truncate(RECENT_LIMIT);
+    }
+
+    /// Adds a remote, or says why it can't be added.
+    pub fn add_remote(&mut self, name: &str, url: &str) -> Result<(), String> {
+        let (name, url) = (name.trim(), url.trim().trim_end_matches('/'));
+        check_remote_name(name)?;
+        if self.remotes.iter().any(|remote| remote.name == name) {
+            return Err(format!("A remote named \"{name}\" already exists"));
+        }
+        check_remote_url(url)?;
+        self.remotes.push(Remote {
+            name: name.to_owned(),
+            url: url.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// Flattens the library for storage: eframe stores what serde can write, and the client keeps
+    /// no serde dependency of its own for two lists.
+    pub fn to_stored(&self) -> (Vec<String>, Vec<(String, String)>) {
+        let remotes = self
+            .remotes
+            .iter()
+            .map(|remote| (remote.name.clone(), remote.url.clone()))
+            .collect();
+        (self.recent.clone(), remotes)
+    }
+
+    pub fn from_stored((recent, remotes): (Vec<String>, Vec<(String, String)>)) -> Self {
+        Self {
+            recent,
+            remotes: remotes
+                .into_iter()
+                .map(|(name, url)| Remote { name, url })
+                .collect(),
+        }
+    }
+}
+
+fn check_remote_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Name the remote".to_owned());
+    }
+    if name.contains("://") {
+        return Err("A remote's name can't be a URL".to_owned());
+    }
+    Ok(())
+}
+
+/// A remote's URL names a scheme Lore speaks and a host, and nothing after the host.
+pub fn check_remote_url(url: &str) -> Result<(), String> {
+    let Some(host) = SCHEMES.iter().find_map(|scheme| url.strip_prefix(scheme)) else {
+        return Err(format!(
+            "The URL must start with one of {}",
+            SCHEMES.join(", ")
+        ));
+    };
+    if host.is_empty() {
+        return Err("The URL must name a host".to_owned());
+    }
+    if host.contains('/') {
+        return Err("The URL must not contain a path".to_owned());
+    }
+    Ok(())
+}
+
+/// A new repository's name: letters, numbers, dots, underscores and hyphens, up to 65 of them.
+pub fn check_repository_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Name the repository".to_owned());
+    }
+    if name.chars().count() > 65 {
+        return Err("A repository name can be at most 65 characters".to_owned());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("Only letters, numbers, dots, underscores, and hyphens are allowed".to_owned());
+    }
+    Ok(())
+}
+
+/// Whether `path` is the root of a Lore working tree: it holds a `.lore` folder, or the `.urc`
+/// folder older instances have.
+pub fn is_working_tree(path: &Path) -> bool {
+    path.join(".lore").is_dir() || path.join(".urc").is_dir()
+}

@@ -5,9 +5,12 @@
 use eframe::egui;
 
 use crate::instance::Instance;
+use crate::library::Library;
 
 /// The key the open instances are stored under, in eframe's per-user storage.
 const OPEN_INSTANCES: &str = "open_instances";
+/// The key the repositories opened before and the remotes are stored under.
+const LIBRARY: &str = "library";
 
 /// The desktop client's window.
 #[lore_macro::test_pub]
@@ -16,6 +19,7 @@ pub struct LoreDesktop {
     active: usize,
     /// The window had focus last frame.
     focused: bool,
+    library: Library,
 }
 
 impl LoreDesktop {
@@ -41,7 +45,14 @@ impl LoreDesktop {
             tabs,
             active,
             focused: true,
+            library: Library::default(),
         }
+    }
+
+    /// Gives the window the repositories opened before and the remotes, as they were stored.
+    pub fn with_library(mut self, library: Library) -> Self {
+        self.library = library;
+        self
     }
 
     /// Reads every open instance's status.
@@ -77,7 +88,7 @@ impl LoreDesktop {
             }
             if ui
                 .button("+")
-                .on_hover_text("Open another instance")
+                .on_hover_text("Open, create or clone another repository")
                 .clicked()
             {
                 self.tabs.push(Instance::new(String::new()));
@@ -112,14 +123,17 @@ impl LoreDesktop {
             if gained_focus {
                 tab.focused();
             }
-            tab.drain_messages(&ctx);
+            tab.drain_messages(&ctx, &self.library);
+            if let Some(path) = tab.take_newly_read() {
+                self.library.opened(&path);
+            }
         }
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.add_space(2.0);
             self.tab_bar(ui);
             ui.add_space(2.0);
         });
-        self.tabs[self.active].show(ui);
+        self.tabs[self.active].show(ui, &mut self.library);
     }
 }
 
@@ -130,7 +144,15 @@ impl eframe::App for LoreDesktop {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, OPEN_INSTANCES, &self.open_paths());
+        eframe::set_value(storage, LIBRARY, &self.library.to_stored());
     }
+}
+
+/// The repositories opened before and the remotes, as they were stored.
+pub fn remembered_library(storage: Option<&dyn eframe::Storage>) -> Library {
+    storage
+        .and_then(|storage| eframe::get_value(storage, LIBRARY))
+        .map_or_else(Library::default, Library::from_stored)
 }
 
 /// The instances open when the client last closed.

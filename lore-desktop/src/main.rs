@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use lore_desktop::app::LoreDesktop;
 use lore_desktop::app::remembered_instances;
+use lore_desktop::app::remembered_library;
 
 fn main() -> ExitCode {
     match lore::load_auth_settings() {
@@ -41,7 +42,8 @@ fn main() -> ExitCode {
         "Lore",
         options,
         Box::new(|cc| {
-            let mut app = LoreDesktop::new(remembered_instances(cc.storage), instance_path);
+            let mut app = LoreDesktop::new(remembered_instances(cc.storage), instance_path)
+                .with_library(remembered_library(cc.storage));
             app.refresh_all(&cc.egui_ctx);
             Ok(Box::new(app))
         }),

@@ -25,6 +25,9 @@ use crate::diff::DiffModel;
 use crate::diff::RowKind;
 use crate::history::HistoryMessage;
 use crate::history::HistoryModel;
+use crate::home::HomeAction;
+use crate::home::HomeState;
+use crate::library::Library;
 use crate::locks::LockMessage;
 use crate::locks::LockModel;
 use crate::notify::Live;
@@ -38,6 +41,8 @@ use crate::status::action_label;
 use crate::worker::Change;
 use crate::worker::StatusRequest;
 use crate::worker::absolute_path;
+use crate::worker::drain;
+use crate::worker::repainting_channel;
 use crate::worker::spawn_read;
 use crate::worker::spawn_status;
 
@@ -81,6 +86,14 @@ pub struct Instance {
     live_messages: Option<mpsc::Receiver<NotifyMessage>>,
     /// When the status was last read.
     updated: Option<chrono::DateTime<chrono::Local>>,
+    /// The tab holds a repository; until it does, it shows the home page.
+    opened: bool,
+    home: HomeState,
+    /// The path of a repository the tab read for the first time, for the window's list of
+    /// repositories opened before.
+    newly_read: Option<String>,
+    /// The path last given to `newly_read`.
+    recorded: Option<String>,
 }
 
 impl Drop for Instance {
@@ -98,42 +111,9 @@ pub enum View {
     Locks,
 }
 
-/// Takes every message waiting in `slot`'s channel and passes it to `apply`. Once the call's
-/// thread has ended and its messages are taken, empties `slot` and returns true.
-fn drain<M>(slot: &mut Option<mpsc::Receiver<M>>, mut apply: impl FnMut(M)) -> bool {
-    let Some(receiver) = slot else {
-        return false;
-    };
-    loop {
-        match receiver.try_recv() {
-            Ok(message) => apply(message),
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                *slot = None;
-                return true;
-            }
-        }
-    }
-}
-
-/// A channel whose sender asks `ctx` to repaint after each message, so the window draws it.
-fn repainting_channel<M: Send + 'static>(
-    ctx: &egui::Context,
-) -> (impl Fn(M) + Send + Sync + 'static, mpsc::Receiver<M>) {
-    let (sender, receiver) = mpsc::channel();
-    let repaint = ctx.clone();
-    let sink = move |message| {
-        // The tab may have closed; nothing is left to show the message then.
-        let _ = sender.send(message);
-        repaint.request_repaint();
-    };
-    (sink, receiver)
-}
-
 impl Instance {
     pub fn new(instance_path: String) -> Self {
         Self {
-            instance_path,
             status: StatusModel::default(),
             messages: None,
             commit_message: String::new(),
@@ -156,6 +136,48 @@ impl Instance {
             live: LiveModel::default(),
             live_messages: None,
             updated: None,
+            opened: !instance_path.trim().is_empty(),
+            home: HomeState::default(),
+            newly_read: None,
+            recorded: None,
+            instance_path,
+        }
+    }
+
+    /// The path of a repository the tab has read for the first time since the last call.
+    pub fn take_newly_read(&mut self) -> Option<String> {
+        self.newly_read.take()
+    }
+
+    /// Carries out what the home page asked for.
+    fn act(&mut self, ctx: &egui::Context, action: HomeAction) {
+        match action {
+            HomeAction::Open(path) => {
+                self.instance_path = path;
+                self.opened = true;
+                self.refresh(ctx);
+            }
+            HomeAction::Create { path, name } => {
+                self.instance_path = path;
+                self.run(ctx, false, Change::CreateLocal(name));
+            }
+            HomeAction::Clone {
+                path,
+                url,
+                start_from,
+                view,
+            } => {
+                self.instance_path = path;
+                self.run(
+                    ctx,
+                    false,
+                    Change::Clone {
+                        url,
+                        start_from,
+                        view,
+                    },
+                );
+            }
         }
     }
 
@@ -415,7 +437,7 @@ impl Instance {
     }
 
     /// Folds the messages the running calls have sent since the last frame into the views.
-    pub fn drain_messages(&mut self, ctx: &egui::Context) {
+    pub fn drain_messages(&mut self, ctx: &egui::Context, library: &Library) {
         let mut moved = false;
         let mut locked = false;
         let mut read = false;
@@ -432,7 +454,13 @@ impl Instance {
             self.status.apply(message);
         });
         if read {
+            // A create or clone the home page started is done: the tab holds the repository.
+            self.opened = true;
             self.updated = Some(chrono::Local::now());
+            if self.recorded.as_deref() != Some(self.path()) {
+                self.recorded = Some(self.path().to_owned());
+                self.newly_read = self.recorded.clone();
+            }
             self.subscribe(ctx);
         }
         if finished && self.status.is_running() {
@@ -440,6 +468,15 @@ impl Instance {
                 "the call ended without reporting".to_owned(),
             )));
         }
+        // A create or clone that failed leaves the tab on the home page, with the reason.
+        if !self.opened
+            && let Progress::Failed(error) = &self.status.progress
+        {
+            self.home.error = Some(error.clone());
+            self.status = StatusModel::default();
+            self.instance_path.clear();
+        }
+        self.home.drain(ctx, library);
         let finished = drain(&mut self.history_messages, |message| {
             self.history.apply(message);
         });
@@ -877,7 +914,23 @@ impl Instance {
 
 impl Instance {
     /// Draws the tab into `ui`.
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn show(&mut self, ui: &mut egui::Ui, library: &mut Library) {
+        if !self.opened {
+            let busy = self.status.is_running().then(|| {
+                self.status
+                    .note
+                    .as_ref()
+                    .map_or_else(|| format!("Setting up {}…", self.path()), |n| n.0.clone())
+            });
+            let mut action = None;
+            egui::CentralPanel::default().show(ui, |ui| {
+                action = self.home.show(ui, library, busy.as_deref());
+            });
+            if let Some(action) = action {
+                self.act(ui.ctx(), action);
+            }
+            return;
+        }
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
             self.toolbar(ui);

@@ -8,8 +8,10 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 
+use eframe::egui;
 use lore::auth::LoreAuthLocalUserInfoArgs;
 use lore::auth::LoreAuthLoginInteractiveArgs;
 use lore::auth::LoreAuthLogoutArgs;
@@ -28,10 +30,14 @@ use lore::interface::LoreArray;
 use lore::interface::LoreEvent;
 use lore::interface::LoreGlobalArgs;
 use lore::interface::LoreRepositoryStatusArgs;
+use lore::interface::LoreSharedStoreMode;
 use lore::interface::LoreString;
 use lore::lock::LoreLockFileAcquireArgs;
 use lore::lock::LoreLockFileReleaseArgs;
 use lore::remote::command::LoreCommand;
+use lore::repository::LoreRepositoryCloneArgs;
+use lore::repository::LoreRepositoryCreateArgs;
+use lore::repository::LoreVfsType;
 use lore::revision::LoreRevisionCommitArgs;
 use lore::revision::LoreRevisionSyncArgs;
 use parking_lot::Mutex;
@@ -76,6 +82,16 @@ pub enum Change {
     Lock(Vec<String>),
     /// Release the locks on these paths, relative to the instance's root, on the current branch.
     Unlock(Vec<String>),
+    /// Create a local-only repository of this name at the instance's path, which needs no server.
+    CreateLocal(String),
+    /// Clone the repository at this URL into the instance's path, which must not exist yet.
+    Clone {
+        url: String,
+        /// The branch or revision to start from; empty for the default branch's latest.
+        start_from: String,
+        /// A view file limiting which folders are cloned; empty for everything.
+        view: String,
+    },
 }
 
 /// A call on one repository instance: an optional change, then a status read.
@@ -137,6 +153,38 @@ pub fn spawn_read<M: 'static>(
         })
 }
 
+/// Takes every message waiting in `slot`'s channel and passes it to `apply`. Once the call's
+/// thread has ended and its messages are taken, empties `slot` and returns true.
+pub fn drain<M>(slot: &mut Option<mpsc::Receiver<M>>, mut apply: impl FnMut(M)) -> bool {
+    let Some(receiver) = slot else {
+        return false;
+    };
+    loop {
+        match receiver.try_recv() {
+            Ok(message) => apply(message),
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                *slot = None;
+                return true;
+            }
+        }
+    }
+}
+
+/// A channel whose sender asks `ctx` to repaint after each message, so the window draws it.
+pub fn repainting_channel<M: Send + 'static>(
+    ctx: &egui::Context,
+) -> (impl Fn(M) + Send + Sync + 'static, mpsc::Receiver<M>) {
+    let (sender, receiver) = mpsc::channel();
+    let repaint = ctx.clone();
+    let sink = move |message| {
+        // The tab may have closed; nothing is left to show the message then.
+        let _ = sender.send(message);
+        repaint.request_repaint();
+    };
+    (sink, receiver)
+}
+
 type Sink = Arc<dyn Fn(StatusMessage) + Send + Sync>;
 
 fn run_request(request: StatusRequest, sink: impl Fn(StatusMessage) + Send + Sync + 'static) {
@@ -149,8 +197,20 @@ fn run_request(request: StatusRequest, sink: impl Fn(StatusMessage) + Send + Syn
         sink(StatusMessage::Complete(Err(err.to_string())));
         return;
     }
+    let mut change_globals = globals.clone();
+    if let Change::CreateLocal(_) = &request.change {
+        // Named rather than given a URL, a repository made with only local data needs no server.
+        change_globals.local = 1;
+        if let Err(err) = std::fs::create_dir_all(&request.instance_path) {
+            sink(StatusMessage::Complete(Err(format!(
+                "could not make {}: {err}",
+                request.instance_path
+            ))));
+            return;
+        }
+    }
     if let Some(command) = change_command(&request.instance_path, request.change)
-        && let Err(message) = run_change(globals.clone(), command, &sink)
+        && let Err(message) = run_change(change_globals, command, &sink)
     {
         sink(StatusMessage::Complete(Err(message)));
         return;
@@ -187,6 +247,19 @@ pub fn absolute_path(instance_path: &str, path: &str) -> LoreString {
                 .to_string_lossy()
                 .as_ref(),
         ),
+    }
+}
+
+/// The revision specifier a clone starts from, for what the user typed: a full revision hash or a
+/// specifier as it is, and anything else as a branch name, at its latest revision, as
+/// `lore clone --branch` does. Empty stays empty: the default branch's latest.
+pub fn start_revision(start_from: &str) -> String {
+    let start_from = start_from.trim();
+    let is_hash = start_from.len() == 64 && start_from.chars().all(|c| c.is_ascii_hexdigit());
+    if start_from.is_empty() || is_hash || start_from.contains('@') {
+        start_from.to_owned()
+    } else {
+        format!("{start_from}@latest")
     }
 }
 
@@ -279,6 +352,26 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
         Change::Lock(list) => LoreLockFileAcquireArgs {
             paths: paths(list),
             branch: LoreString::from(""),
+        }
+        .into(),
+        Change::CreateLocal(name) => LoreRepositoryCreateArgs {
+            repository_url: name.as_str().into(),
+            description: LoreString::from(""),
+            id: LoreString::from(""),
+            vfs: LoreVfsType::default(),
+            use_shared_store: LoreSharedStoreMode::default(),
+            shared_store_path: LoreString::from(""),
+        }
+        .into(),
+        Change::Clone {
+            url,
+            start_from,
+            view,
+        } => LoreRepositoryCloneArgs {
+            repository_url: url.as_str().into(),
+            revision: start_revision(&start_from).as_str().into(),
+            view: view.as_str().into(),
+            ..Default::default()
         }
         .into(),
         // With no owner named, the remote releases only what this user may release.

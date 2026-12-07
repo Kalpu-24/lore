@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-License-Identifier: MIT
+use std::path::Path;
+
+use lore_desktop::home::clone_target;
+use lore_desktop::library::Library;
+use lore_desktop::library::RECENT_LIMIT;
+use lore_desktop::library::check_remote_url;
+use lore_desktop::library::check_repository_name;
+
+#[test]
+fn opening_moves_a_repository_to_the_front_once_and_keeps_the_limit() {
+    let mut library = Library::default();
+    library.opened("a");
+    library.opened("b");
+    library.opened("a");
+    assert_eq!(library.recent, ["a", "b"]);
+
+    for index in 0..RECENT_LIMIT + 5 {
+        library.opened(&index.to_string());
+    }
+    assert_eq!(library.recent.len(), RECENT_LIMIT);
+    assert_eq!(library.recent[0], (RECENT_LIMIT + 4).to_string());
+}
+
+#[test]
+fn a_remote_needs_a_plain_unique_name_and_a_host_only_url() {
+    let mut library = Library::default();
+    assert!(library.add_remote("", "lores://a").is_err());
+    assert!(library.add_remote("lores://a", "lores://a").is_err());
+    assert!(library.add_remote("Team", "https://a").is_err());
+    assert!(library.add_remote("Team", "lores://").is_err());
+    assert!(library.add_remote("Team", "lores://a/org/repo").is_err());
+    // A trailing slash is no path, and spaces around the fields don't count.
+    library
+        .add_remote(" Team ", " lores://lore.example.com/ ")
+        .unwrap();
+    assert_eq!(library.remotes[0].name, "Team");
+    assert_eq!(library.remotes[0].url, "lores://lore.example.com");
+    assert!(library.add_remote("Team", "lore://other").is_err());
+
+    for url in ["lore://h:41337", "grpcs://h", "grpc://127.0.0.1:41338"] {
+        assert_eq!(check_remote_url(url), Ok(()), "{url}");
+    }
+}
+
+#[test]
+fn repository_names_take_letters_digits_dots_underscores_and_hyphens() {
+    for name in ["my-project", "a.b_c-1", &"x".repeat(65)] {
+        assert_eq!(check_repository_name(name), Ok(()), "{name}");
+    }
+    for name in ["", "has space", "a/b", "é", &"x".repeat(66)] {
+        assert!(check_repository_name(name).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn the_library_comes_back_from_storage_as_it_was_stored() {
+    let mut library = Library::default();
+    library.opened("/w/game");
+    library
+        .add_remote("Team", "lores://lore.example.com")
+        .unwrap();
+    assert_eq!(Library::from_stored(library.to_stored()), library);
+}
+
+#[test]
+fn a_clone_goes_into_a_folder_named_after_the_last_segment() {
+    assert_eq!(
+        clone_target("/work", "org/game"),
+        Path::new("/work").join("game")
+    );
+    assert_eq!(
+        clone_target("/work", "game"),
+        Path::new("/work").join("game")
+    );
+}
