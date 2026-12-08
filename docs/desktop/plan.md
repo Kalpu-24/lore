@@ -124,9 +124,16 @@ million-row lists, and one native binary. In build order, foundations first:
       one with no branch points. Checked by hand on a local-only repository: a branch from another
       while on main, the default tag, and the check before a clean and a conflicting merge. The
       merge itself fails there with "No remote configured", which the Server item handles.
-- [ ] Conflicts: a three-way editor (Current, Base, Incoming, Result) that accepts either side per
+- [x] Conflicts: a three-way editor (Current, Base, Incoming, Result) that accepts either side per
       block, takes edits, and marks the file resolved; binary files picked side by side; several
-      files resolved or unresolved at once.
+      files resolved or unresolved at once. The editor reads the conflict markers the merge
+      writes into the file, so each conflict shows its current, base and incoming lines with
+      buttons that take one, both or the base, and the result is the file's text, edited in
+      place and saved. A file that is not text shows its `~mine` (or the file) and `~theirs`
+      copies side by side, kept whole. Mark resolved covers the selected Unmerged files and asks
+      first when any still holds markers; Unresolve returns selected resolved files from Staged.
+      Checked by hand against a local `loreserver`: a text and a binary conflict, a side taken
+      and saved, resolve, unresolve, and take incoming.
 - [ ] Server: Sync and Push off for a local-only repository, force sync and force push behind a
       confirmation, edit the repository view, and a signed-out banner with Sign in.
 - [ ] Watch the working tree and scan on its own after a save; Add to ignore from the tree.

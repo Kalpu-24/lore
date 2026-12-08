@@ -17,9 +17,11 @@ use lore::auth::LoreAuthLoginInteractiveArgs;
 use lore::auth::LoreAuthLogoutArgs;
 use lore::branch::LoreBranchCreateArgs;
 use lore::branch::LoreBranchMergeAbortArgs;
+use lore::branch::LoreBranchMergeResolveArgs;
 use lore::branch::LoreBranchMergeResolveMineArgs;
 use lore::branch::LoreBranchMergeResolveTheirsArgs;
 use lore::branch::LoreBranchMergeStartArgs;
+use lore::branch::LoreBranchMergeUnresolveArgs;
 use lore::branch::LoreBranchPushArgs;
 use lore::branch::LoreBranchSwitchArgs;
 use lore::call_delegation::run_command;
@@ -83,6 +85,10 @@ pub enum Change {
     KeepMine(Vec<String>),
     /// Resolve these conflicted paths by taking the incoming branch's side.
     KeepTheirs(Vec<String>),
+    /// Resolve these conflicted paths with what the working tree holds.
+    Resolve(Vec<String>),
+    /// Return these resolved paths to conflict.
+    Unresolve(Vec<String>),
     /// Abandon the merge in progress, returning the files to the current revision.
     AbortMerge,
     /// Lock these paths, relative to the instance's root, on the current branch.
@@ -362,6 +368,8 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
         .into(),
         Change::KeepMine(list) => LoreBranchMergeResolveMineArgs { paths: paths(list) }.into(),
         Change::KeepTheirs(list) => LoreBranchMergeResolveTheirsArgs { paths: paths(list) }.into(),
+        Change::Resolve(list) => LoreBranchMergeResolveArgs { paths: paths(list) }.into(),
+        Change::Unresolve(list) => LoreBranchMergeUnresolveArgs { paths: paths(list) }.into(),
         Change::AbortMerge => LoreBranchMergeAbortArgs {
             link: LoreString::from(""),
             ignore_links: 0,

@@ -67,8 +67,14 @@ refresh on its own when someone else pushes.
 
    In **Branches**, select `feature` and press **Merge into current**. Both branches changed the
    same line, so the merge stops with a conflict: **Changes** lists `hello.txt` under **Unmerged**,
-   and a notice reads **Merge in progress**. Press **Keep theirs (all)** to take `feature`'s version.
-   The file moves to **Staged**; commit it to finish the merge.
+   and a notice reads **Merge in progress**. Select `hello.txt` and press **Resolve in editor**.
+   The conflict shows your line as **Current** and `feature`'s as **Incoming**; press
+   **Take incoming**, and the **Result** below holds `feature`'s line. Press
+   **Save and mark resolved**. The file moves to **Staged**; commit it to finish the merge.
+
+   > [!TIP]
+   > To settle every conflict at once, press **Keep theirs (all)** or **Keep mine (all)** instead.
+   > A file resolved by mistake can go back: select it under **Staged** and press **Unresolve 1**.
 
    > [!TIP]
    > To back out of a merge instead, press **Abort merge…** beside the notice. The client asks

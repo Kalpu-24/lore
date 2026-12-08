@@ -19,6 +19,7 @@ fn change(path: &str, action: LoreFileAction, section: Section) -> FileRow {
         size: 0,
         section,
         folder: false,
+        resolved: false,
     }
 }
 

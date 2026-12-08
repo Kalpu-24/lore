@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod branches;
+pub mod conflict;
 pub mod diff;
 pub mod files;
 pub mod history;

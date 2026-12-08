@@ -131,6 +131,8 @@ pub struct FileRow {
     pub section: Section,
     /// The path is a folder: one added or deleted with what it holds.
     pub folder: bool,
+    /// A merge conflict that was resolved, which can be returned to conflict.
+    pub resolved: bool,
 }
 
 /// A signed-in user.
@@ -191,6 +193,7 @@ impl StatusMessage {
                     data.flag_conflict_unresolved != 0,
                 ),
                 folder: data.r#type == LoreNodeType::Directory,
+                resolved: data.flag_conflict != 0 && data.flag_conflict_unresolved == 0,
             })),
             LoreEvent::RevisionSyncProgress(data) => {
                 let done = data.file_update + data.file_delete;

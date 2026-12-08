@@ -59,6 +59,19 @@ fn resolving_conflicts_names_each_path_absolutely() {
     };
     assert_eq!(paths, [expected("a.txt"), expected("Maps/b.umap")]);
 
+    let Some(LoreCommand::BranchMergeResolve(args)) =
+        change_command("/work/game", Change::Resolve(vec!["a.txt".to_owned()]))
+    else {
+        panic!("not a resolve command");
+    };
+    assert_eq!(args.paths.as_slice()[0].as_str(), expected("a.txt"));
+    let Some(LoreCommand::BranchMergeUnresolve(args)) =
+        change_command("/work/game", Change::Unresolve(vec!["a.txt".to_owned()]))
+    else {
+        panic!("not an unresolve command");
+    };
+    assert_eq!(args.paths.as_slice()[0].as_str(), expected("a.txt"));
+
     let Some(LoreCommand::BranchMergeStart(args)) =
         change_command("/work/game", Change::Merge("feature".to_owned()))
     else {

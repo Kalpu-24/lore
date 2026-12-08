@@ -33,6 +33,7 @@ fn window_with(rows: usize) -> LoreDesktop {
             size: 1 << 20,
             section: Section::Unstaged,
             folder: false,
+            resolved: false,
         }));
     }
     status.apply(StatusMessage::Complete(Ok(())));

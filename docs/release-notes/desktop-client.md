@@ -8,6 +8,7 @@ type: feature
   working tree with each change marked, and previews text, Markdown and images, or a changed
   file's diff. It covers the daily loop: status with scan, stage, unstage, revert and commit; sync and push with progress;
   history with each revision's files and side-by-side diffs; branches with create, switch and
-  merge, resolving conflicts by keeping mine or theirs, or aborting; and file locks. It refreshes
+  merge, resolving conflicts in a three-way editor, by keeping mine or theirs, or aborting, and
+  returning resolved files to conflict; and file locks. It refreshes
   when someone pushes, branches or locks, or when its window gains focus where the remote sends no
   notifications.

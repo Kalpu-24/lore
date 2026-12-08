@@ -25,6 +25,10 @@ use crate::branches::CONFLICTS_SHOWN;
 use crate::branches::MergeCheck;
 use crate::branches::MergeCheckMessage;
 use crate::branches::check_branch_name;
+use crate::conflict::ConflictEditor;
+use crate::conflict::Content;
+use crate::conflict::Side;
+use crate::conflict::marked_up;
 use crate::diff::DIFF_CAP;
 use crate::diff::DiffMessage;
 use crate::diff::DiffModel;
@@ -129,6 +133,10 @@ pub struct Instance {
     preview: Option<Preview>,
     /// A Markdown preview shows its source rather than the rendered text.
     markdown_source: bool,
+    /// The conflicted file open in the Changes view's editor.
+    conflict: Option<ConflictEditor>,
+    /// The files the resolve waiting for confirmation covers that still hold conflict markers.
+    still_marked: Vec<String>,
 }
 
 impl Drop for Instance {
@@ -184,6 +192,8 @@ impl Instance {
             tree: FileTree::default(),
             preview: None,
             markdown_source: false,
+            conflict: None,
+            still_marked: Vec::new(),
             instance_path,
         }
     }
@@ -843,6 +853,24 @@ impl Instance {
                 {
                     return Some(Change::Unstage(all_or_selected()));
                 }
+                let resolved: Vec<String> = self
+                    .status
+                    .files(Section::Staged)
+                    .iter()
+                    .filter(|file| file.resolved && selected.contains(&file.path))
+                    .map(|file| file.path.clone())
+                    .collect();
+                if !resolved.is_empty()
+                    && ui
+                        .add_enabled(
+                            idle,
+                            egui::Button::new(format!("Unresolve {}", resolved.len())),
+                        )
+                        .on_hover_text("Return the selected resolved files to conflict")
+                        .clicked()
+                {
+                    return Some(Change::Unresolve(resolved));
+                }
             }
             Section::Unmerged => {
                 let conflicts = if selected.is_empty() {
@@ -873,6 +901,30 @@ impl Instance {
                     .clicked()
                 {
                     return Some(Change::KeepTheirs(conflicts));
+                }
+                let resolve = ui
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(format!("Mark resolved ({})", scope(&selected))),
+                    )
+                    .on_hover_text("Resolve with the files as they are in the working tree");
+                if resolve.clicked() {
+                    let root = std::path::Path::new(self.instance_path.trim());
+                    self.still_marked = marked_up(root, &conflicts);
+                    if self.still_marked.is_empty() {
+                        return Some(Change::Resolve(conflicts));
+                    }
+                    self.pending_confirm = Some(Change::Resolve(conflicts));
+                }
+                let edit = ui
+                    .add_enabled(selected.len() == 1, egui::Button::new("Resolve in editor"))
+                    .on_hover_text("Settle the file's conflicts side by side")
+                    .on_disabled_hover_text("Select one file to open it in the editor");
+                if edit.clicked() {
+                    self.conflict = Some(ConflictEditor::open(
+                        std::path::Path::new(self.instance_path.trim()),
+                        &selected[0],
+                    ));
                 }
             }
         }
@@ -1061,6 +1113,17 @@ impl Instance {
                 ),
                 "Sync",
             ),
+            Some(Change::Resolve(paths)) => (
+                "Mark resolved?",
+                format!(
+                    "{} of the {} file(s) still hold conflict markers, which would be committed \
+                     as they are:\n{}",
+                    self.still_marked.len(),
+                    paths.len(),
+                    self.still_marked.join("\n")
+                ),
+                "Mark resolved",
+            ),
             Some(Change::Merge(source)) => (
                 "Merge?",
                 format!(
@@ -1130,6 +1193,9 @@ impl Instance {
                 .show(ui, |ui| self.diff_panel(ui));
         }
         match self.view {
+            View::Changes if self.conflict.is_some() => {
+                egui::CentralPanel::default().show(ui, |ui| self.conflict_editor(ui));
+            }
             View::Changes => {
                 egui::Panel::bottom("commit").show(ui, |ui| {
                     ui.add_space(4.0);
@@ -1949,30 +2015,185 @@ impl Instance {
         if showing_changes {
             self.diff_body(ui);
         } else {
-            match preview {
-                Preview::Text(text) if text.markdown && !markdown_source => {
-                    egui::ScrollArea::both()
-                        .auto_shrink(false)
-                        .show(ui, |ui| markdown(ui, &text.text));
-                }
-                Preview::Text(text) => text_lines(ui, text),
-                Preview::Image { uri, bytes } => {
-                    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                        ui.add(egui::Image::from_bytes(uri.clone(), bytes.clone()).shrink_to_fit());
-                    });
-                }
-                Preview::Binary { kind, size } => {
-                    ui.label(kind);
-                    ui.weak(format!("{size} B"));
-                }
-                Preview::Missing => {
-                    ui.weak("The file is not in the working tree.");
-                }
-            }
+            preview_view(ui, preview, markdown_source);
         }
         self.markdown_source = markdown_source;
         if changes != showing_changes {
             self.select_file(ui.ctx(), path, changes);
+        }
+    }
+
+    /// The conflicted file open in the editor: each conflict's sides, with buttons that settle
+    /// it, over the result to save; or, for a file that is not text, its two sides to pick from.
+    fn conflict_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(editor) = &mut self.conflict else {
+            return;
+        };
+        let root = std::path::PathBuf::from(self.instance_path.trim());
+        let idle = !self.status.is_running();
+        let remaining = editor.remaining();
+        let mut close = false;
+        let mut change = None;
+        let mut take = None;
+        let mut edited = false;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            close = ui
+                .small_button("×")
+                .on_hover_text("Close the editor")
+                .clicked();
+            ui.strong(&editor.path);
+            if remaining > 0 {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("{remaining} conflict(s) left"),
+                );
+            }
+        });
+        ui.horizontal(|ui| {
+            let path = vec![editor.path.clone()];
+            if ui
+                .add_enabled(idle, egui::Button::new("Keep current"))
+                .on_hover_text("Resolve with the current branch's whole file")
+                .clicked()
+            {
+                change = Some(Change::KeepMine(path.clone()));
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Take incoming"))
+                .on_hover_text("Resolve with the incoming branch's whole file")
+                .clicked()
+            {
+                change = Some(Change::KeepTheirs(path.clone()));
+            }
+            if let Content::Text { unsaved, .. } = editor.content {
+                ui.separator();
+                if ui.add_enabled(unsaved, egui::Button::new("Save")).clicked() {
+                    editor.error = editor.save(&root).err().map(|err| err.to_string());
+                }
+                let resolve = ui
+                    .add_enabled(
+                        idle && remaining == 0,
+                        egui::Button::new("Save and mark resolved"),
+                    )
+                    .on_disabled_hover_text("Settle every conflict first");
+                if resolve.clicked() {
+                    editor.error = editor.save(&root).err().map(|err| err.to_string());
+                    if editor.error.is_none() {
+                        change = Some(Change::Resolve(path));
+                    }
+                }
+                if ui
+                    .add_enabled(unsaved, egui::Button::new("Discard edits"))
+                    .on_hover_text("Read the file again as it is on disk")
+                    .clicked()
+                {
+                    *editor = ConflictEditor::open(&root, &editor.path);
+                }
+            }
+        });
+        if let Some(error) = &editor.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        ui.separator();
+        match &mut editor.content {
+            Content::Text {
+                result, conflicts, ..
+            } => {
+                egui::ScrollArea::vertical()
+                    .id_salt("conflicts")
+                    .max_height(ui.available_height() * 0.5)
+                    .show(ui, |ui| {
+                        for (index, conflict) in conflicts.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.strong(format!("Conflict {}", index + 1));
+                                    for (label, side) in [
+                                        ("Take current", Side::Current),
+                                        ("Take incoming", Side::Incoming),
+                                        ("Take both", Side::Both),
+                                        ("Take base", Side::Base),
+                                    ] {
+                                        if ui.small_button(label).clicked() {
+                                            take = Some((index, side));
+                                        }
+                                    }
+                                });
+                                ui.columns(3, |columns| {
+                                    for (column, title, text) in [
+                                        (0, "Current", &conflict.current),
+                                        (1, "Base", &conflict.base),
+                                        (2, "Incoming", &conflict.incoming),
+                                    ] {
+                                        columns[column].weak(title);
+                                        columns[column]
+                                            .label(egui::RichText::new(text).monospace());
+                                    }
+                                });
+                                ui.separator();
+                            });
+                        }
+                    });
+                ui.strong("Result");
+                egui::ScrollArea::both()
+                    .id_salt("result")
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        edited = ui
+                            .add(
+                                egui::TextEdit::multiline(result)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed();
+                    });
+            }
+            Content::Sides { current, incoming } => {
+                ui.weak("The file is not text: keep one side whole.");
+                ui.columns(2, |columns| {
+                    columns[0].strong("Current");
+                    preview_view(&mut columns[0], current, true);
+                    columns[1].strong("Incoming");
+                    preview_view(&mut columns[1], incoming, true);
+                });
+            }
+        }
+        if let Some((index, side)) = take {
+            editor.take(index, side);
+        } else if edited {
+            editor.edited();
+        }
+        if let Some(change) = change {
+            close = true;
+            self.run(ui.ctx(), false, change);
+        }
+        if close {
+            self.conflict = None;
+        }
+    }
+}
+
+/// A file's preview: its text, rendered Markdown unless `markdown_source`, its image, or its type
+/// and size.
+fn preview_view(ui: &mut egui::Ui, preview: &Preview, markdown_source: bool) {
+    match preview {
+        Preview::Text(text) if text.markdown && !markdown_source => {
+            egui::ScrollArea::both()
+                .auto_shrink(false)
+                .show(ui, |ui| markdown(ui, &text.text));
+        }
+        Preview::Text(text) => text_lines(ui, text),
+        Preview::Image { uri, bytes } => {
+            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                ui.add(egui::Image::from_bytes(uri.clone(), bytes.clone()).shrink_to_fit());
+            });
+        }
+        Preview::Binary { kind, size } => {
+            ui.label(kind);
+            ui.weak(format!("{size} B"));
+        }
+        Preview::Missing => {
+            ui.weak("The file is not in the working tree.");
         }
     }
 }

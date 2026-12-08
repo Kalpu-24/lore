@@ -349,9 +349,11 @@ pub fn read_preview(path: &Path) -> Preview {
     let Ok(metadata) = std::fs::metadata(path) else {
         return Preview::Missing;
     };
+    // A merge's copy, such as `logo.png~theirs`, takes the type of the file it copies.
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
+        .and_then(|extension| extension.split('~').next())
         .map_or_else(String::new, str::to_ascii_lowercase);
     let binary = || Preview::Binary {
         kind: match extension.as_str() {
