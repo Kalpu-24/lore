@@ -30,6 +30,19 @@ fn change_paths_are_made_absolute_under_the_instance() {
 }
 
 #[test]
+fn sync_goes_to_the_revision_given_or_to_the_tip() {
+    for revision in ["", "0123abcd"] {
+        let Some(LoreCommand::RevisionSync(args)) =
+            change_command("/work/game", Change::Sync(revision.to_owned()))
+        else {
+            panic!("not a sync command");
+        };
+        assert_eq!(args.revision.as_str(), revision);
+        assert_eq!(args.reset, 0);
+    }
+}
+
+#[test]
 fn resolving_conflicts_names_each_path_absolutely() {
     let Some(LoreCommand::BranchMergeResolveTheirs(args)) = change_command(
         "/work/game",

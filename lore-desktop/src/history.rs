@@ -3,12 +3,15 @@
 //! The history view's model: a branch's revisions, and the files one of them changed, folded from
 //! the events of `revision history` and `revision info`.
 
+use std::collections::BTreeSet;
+
 use lore::interface::LoreEvent;
 use lore::interface::LoreFileAction;
 use lore::interface::LoreMetadata;
 use lore::interface::metadata;
 
 use crate::status::Progress;
+use crate::status::User;
 
 /// One revision of the history.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -110,12 +113,15 @@ pub struct HistoryModel {
     pub selected: Option<usize>,
     pub changes: Vec<ChangeRow>,
     pub changes_progress: Progress,
+    /// The indexes of the revisions whose whole message the list shows.
+    pub expanded: BTreeSet<usize>,
 }
 
 impl HistoryModel {
     /// Clears the last history, for a new call.
     pub fn start(&mut self) {
         self.revisions.clear();
+        self.expanded.clear();
         self.selected = None;
         self.changes.clear();
         self.changes_progress = Progress::Idle;
@@ -161,5 +167,42 @@ impl HistoryModel {
 
     pub fn selected_revision(&self) -> Option<&RevisionRow> {
         self.revisions.get(self.selected?)
+    }
+
+    /// Shows the revision at `index` with its whole message, or with its summary alone if it was.
+    pub fn toggle_expanded(&mut self, index: usize) {
+        if !self.expanded.remove(&index) {
+            self.expanded.insert(index);
+        }
+    }
+
+    /// How many lines the revision at `index` takes in the list: its message's, up to
+    /// [`EXPANDED_LINES`], once expanded, and one otherwise.
+    pub fn row_lines(&self, index: usize) -> usize {
+        if !self.expanded.contains(&index) {
+            return 1;
+        }
+        self.revisions[index]
+            .message
+            .trim_end()
+            .lines()
+            .count()
+            .clamp(1, EXPANDED_LINES)
+    }
+}
+
+/// The most lines of a message an expanded revision shows in the list; the details below it show
+/// the rest.
+pub const EXPANDED_LINES: usize = 12;
+
+impl RevisionRow {
+    /// Whether the message holds more than its summary.
+    pub fn has_description(&self) -> bool {
+        self.message.trim_end().lines().nth(1).is_some()
+    }
+
+    /// Whether `user` made the revision.
+    pub fn made_by(&self, user: Option<&User>) -> bool {
+        user.is_some_and(|user| !user.id.is_empty() && user.id == self.created_by)
     }
 }

@@ -7,6 +7,7 @@ use lore_desktop::status::RemoteState;
 use lore_desktop::status::Section;
 use lore_desktop::status::StatusMessage;
 use lore_desktop::status::StatusModel;
+use lore_desktop::status::User;
 
 fn file(path: &str, section: Section) -> StatusMessage {
     StatusMessage::File(FileRow {
@@ -147,10 +148,14 @@ fn progress_shows_while_running_and_clears_when_the_call_ends() {
 fn the_user_outlives_the_status_read_it_preceded() {
     let mut model = StatusModel::default();
     model.start();
-    model.apply(StatusMessage::User(Some("ada".to_owned())));
+    let ada = User {
+        name: "Ada".to_owned(),
+        id: "ada-1".to_owned(),
+    };
+    model.apply(StatusMessage::User(Some(ada.clone())));
     model.apply(StatusMessage::Begin);
     model.apply(StatusMessage::Complete(Ok(())));
-    assert_eq!(model.user.as_deref(), Some("ada"));
+    assert_eq!(model.user, Some(ada));
 
     model.start();
     model.apply(StatusMessage::User(None));

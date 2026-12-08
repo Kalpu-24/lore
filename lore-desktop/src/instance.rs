@@ -31,6 +31,7 @@ use crate::files::Preview;
 use crate::files::Staged;
 use crate::files::TextPreview;
 use crate::files::read_preview;
+use crate::history::EXPANDED_LINES;
 use crate::history::HistoryMessage;
 use crate::history::HistoryModel;
 use crate::home::HomeAction;
@@ -84,6 +85,8 @@ pub struct Instance {
     pending_confirm: Option<Change>,
     view: View,
     history: HistoryModel,
+    /// The branch whose history is shown; empty for the current branch.
+    history_branch: String,
     /// Messages of the running history call.
     history_messages: Option<mpsc::Receiver<HistoryMessage>>,
     /// Messages of the running info call on the selected revision.
@@ -147,6 +150,7 @@ impl Instance {
             pending_confirm: None,
             view: View::Changes,
             history: HistoryModel::default(),
+            history_branch: String::new(),
             history_messages: None,
             changes_messages: None,
             diff: None,
@@ -387,16 +391,24 @@ impl Instance {
         }
     }
 
-    /// Reads the branch's history, replacing the last one read.
+    /// Reads the history of the branch chosen, or of the current one, replacing the last one
+    /// read. A read still running is left to finish; its messages go nowhere.
     fn load_history(&mut self, ctx: &egui::Context) {
-        if self.history.progress == Progress::Running || self.path().is_empty() {
+        if self.path().is_empty() {
             return;
+        }
+        if self.branches.progress == Progress::Idle {
+            self.load_branches(ctx);
         }
         let (sink, receiver) = repainting_channel(ctx);
         self.history.start();
+        let args = LoreRevisionHistoryArgs {
+            branch: self.history_branch.as_str().into(),
+            ..Default::default()
+        };
         let spawned = spawn_read(
             self.path(),
-            LoreRevisionHistoryArgs::default().into(),
+            args.into(),
             HistoryMessage::from_event,
             |error| HistoryMessage::Complete(Err(error)),
             sink,
@@ -650,7 +662,7 @@ impl Instance {
                 .on_hover_text("Bring the working tree to the branch tip, merging if it diverged")
                 .clicked()
             {
-                change = Some(Change::Sync);
+                change = Some(Change::Sync(String::new()));
             }
             if ui
                 .add_enabled(idle, egui::Button::new("Push"))
@@ -661,7 +673,7 @@ impl Instance {
             }
             ui.separator();
             if let Some(user) = &self.status.user {
-                ui.label(format!("Signed in as {user}"));
+                ui.label(format!("Signed in as {}", user.name));
                 if ui.add_enabled(idle, egui::Button::new("Log out")).clicked() {
                     change = Some(Change::LogOut);
                 }
@@ -1008,6 +1020,19 @@ impl Instance {
                     .to_owned(),
                 "Abort merge",
             ),
+            Some(Change::Sync(revision)) => (
+                "Sync to this revision?",
+                format!(
+                    "Bring the working tree to revision {}? Its files change to match that \
+                     revision. Sync again later to return to the branch's latest.",
+                    self.history
+                        .revisions
+                        .iter()
+                        .find(|row| row.revision == *revision)
+                        .map_or_else(|| short(revision).to_owned(), |row| row.number.to_string())
+                ),
+                "Sync",
+            ),
             _ => return,
         };
         let mut answer = None;
@@ -1096,7 +1121,11 @@ impl Instance {
                         .min_size(120.0)
                         .show(ui, |ui| self.revision_details(ui));
                 }
-                egui::CentralPanel::default().show(ui, |ui| self.revisions(ui));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    self.history_bar(ui);
+                    ui.separator();
+                    self.revisions(ui);
+                });
             }
             View::Branches => {
                 egui::CentralPanel::default().show(ui, |ui| self.branch_list(ui));
@@ -1127,8 +1156,51 @@ impl Instance {
             Progress::Idle | Progress::Done => {}
         }
         let mut clicked = None;
+        let mut toggled = None;
         let history = &self.history;
-        TableBuilder::new(ui)
+        let user = self.status.user.as_ref();
+        let draw = |mut row: egui_extras::TableRow<'_, '_>| {
+            let index = row.index();
+            let revision = &history.revisions[index];
+            row.set_selected(history.selected == Some(index));
+            row.col(|ui| {
+                ui.label(revision.number.to_string());
+            });
+            row.col(|ui| {
+                ui.label(revision.timestamp.map_or_else(String::new, format_time));
+            });
+            row.col(|ui| {
+                if revision.made_by(user) {
+                    ui.strong("You").on_hover_text(&revision.created_by);
+                } else {
+                    ui.label(&revision.created_by);
+                }
+            });
+            row.col(|ui| {
+                let expanded = history.expanded.contains(&index);
+                if revision.has_description() {
+                    let arrow = ui
+                        .add(egui::Button::new(if expanded { "▾" } else { "▸" }).frame(false))
+                        .on_hover_text("Show or hide the description");
+                    if arrow.clicked() {
+                        toggled = Some(index);
+                    }
+                }
+                if expanded {
+                    ui.vertical(|ui| {
+                        for line in revision.message.trim_end().lines().take(EXPANDED_LINES) {
+                            ui.label(line);
+                        }
+                    });
+                } else {
+                    ui.label(revision.summary());
+                }
+            });
+            if row.response().clicked() {
+                clicked = Some(index);
+            }
+        };
+        let table = TableBuilder::new(ui)
             .striped(true)
             .sense(egui::Sense::click())
             .column(Column::exact(60.0))
@@ -1141,31 +1213,76 @@ impl Instance {
                         ui.weak(title);
                     });
                 }
-            })
-            .body(|body| {
-                body.rows(ROW_HEIGHT, history.revisions.len(), |mut row| {
-                    let index = row.index();
-                    let revision = &history.revisions[index];
-                    row.set_selected(history.selected == Some(index));
-                    row.col(|ui| {
-                        ui.label(revision.number.to_string());
-                    });
-                    row.col(|ui| {
-                        ui.label(revision.timestamp.map_or_else(String::new, format_time));
-                    });
-                    row.col(|ui| {
-                        ui.label(&revision.created_by);
-                    });
-                    row.col(|ui| {
-                        ui.label(revision.summary());
-                    });
-                    if row.response().clicked() {
-                        clicked = Some(index);
+            });
+        // Rows of one height cost nothing to place; expanded ones are measured, every frame.
+        if history.expanded.is_empty() {
+            table.body(|body| body.rows(ROW_HEIGHT, history.revisions.len(), draw));
+        } else {
+            let heights = (0..history.revisions.len())
+                .map(|index| ROW_HEIGHT * history.row_lines(index) as f32 + 2.0);
+            table.body(|body| body.heterogeneous_rows(heights, draw));
+        }
+        if let Some(index) = toggled {
+            self.history.toggle_expanded(index);
+        } else if let Some(index) = clicked {
+            self.select_revision(ui.ctx(), index);
+        }
+    }
+
+    /// The branch whose history is shown, and syncing the working tree to the selected revision.
+    fn history_bar(&mut self, ui: &mut egui::Ui) {
+        let current = self
+            .status
+            .revision
+            .as_ref()
+            .map_or("", |revision| revision.branch.as_str())
+            .to_owned();
+        let mut branch = self.history_branch.clone();
+        ui.horizontal(|ui| {
+            ui.label("Branch");
+            let shown = match branch.as_str() {
+                "" => format!("{current} (current)"),
+                name => name.to_owned(),
+            };
+            egui::ComboBox::from_id_salt("history-branch")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut branch, String::new(), format!("{current} (current)"));
+                    let mut last = "";
+                    // Rows sort by name, so a branch both local and remote is listed once.
+                    for row in &self.branches.rows {
+                        if row.name != last && row.name != current {
+                            ui.selectable_value(&mut branch, row.name.clone(), &row.name);
+                        }
+                        last = &row.name;
                     }
                 });
-            });
-        if let Some(index) = clicked {
-            self.select_revision(ui.ctx(), index);
+            if self.branches.progress == Progress::Running {
+                ui.spinner();
+            }
+            ui.separator();
+            // Syncing moves the working tree along the current branch only.
+            let on_current = branch.is_empty() || branch == current;
+            let selected = self
+                .history
+                .selected_revision()
+                .map(|revision| revision.revision.clone());
+            let sync = ui
+                .add_enabled(
+                    on_current && selected.is_some() && !self.status.is_running(),
+                    egui::Button::new("Sync to this revision…"),
+                )
+                .on_hover_text("Bring the working tree to the selected revision")
+                .on_disabled_hover_text("Select a revision of the current branch");
+            if sync.clicked()
+                && let Some(revision) = selected
+            {
+                self.pending_confirm = Some(Change::Sync(revision));
+            }
+        });
+        if branch != self.history_branch {
+            self.history_branch = branch;
+            self.load_history(ui.ctx());
         }
     }
 

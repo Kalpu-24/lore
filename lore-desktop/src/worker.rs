@@ -43,6 +43,7 @@ use lore::revision::LoreRevisionSyncArgs;
 use parking_lot::Mutex;
 
 use crate::status::StatusMessage;
+use crate::status::User;
 
 /// What a request changes in the instance before its status is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,8 +59,9 @@ pub enum Change {
     Revert(Vec<String>),
     /// Commit the staged files with this message.
     Commit(String),
-    /// Bring the instance to its branch's tip, merging when local and remote have diverged.
-    Sync,
+    /// Bring the instance to this revision of its branch, or to the branch's tip when empty,
+    /// merging when local and remote have diverged.
+    Sync(String),
     /// Push the current branch and its revisions to the remote.
     Push,
     /// Sign in to the instance's remote in the browser.
@@ -297,7 +299,11 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
         }
         .into(),
         // Empty syncs to the branch tip, as `lore sync` does without a revision.
-        Change::Sync => LoreRevisionSyncArgs::default().into(),
+        Change::Sync(revision) => LoreRevisionSyncArgs {
+            revision: revision.as_str().into(),
+            ..Default::default()
+        }
+        .into(),
         Change::Push => LoreBranchPushArgs {
             branch: LoreString::from(""),
             fast_forward_merge: 0,
@@ -405,7 +411,7 @@ fn run_change(globals: LoreGlobalArgs, command: LoreCommand, sink: &Sink) -> Res
 
 /// The user the instance's remote knows this client as, from the locally stored token, or
 /// `None` when no one is signed in or the call fails.
-fn read_user(globals: LoreGlobalArgs) -> Option<String> {
+fn read_user(globals: LoreGlobalArgs) -> Option<User> {
     let user = Arc::new(Mutex::new(None));
     let found = Arc::clone(&user);
     let callback: Box<dyn Fn(&LoreEvent) + Send + Sync> = Box::new(move |event| {

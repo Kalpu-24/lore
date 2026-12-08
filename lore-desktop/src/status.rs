@@ -133,6 +133,15 @@ pub struct FileRow {
     pub folder: bool,
 }
 
+/// A signed-in user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    /// The name to show: the user's name, or their id when they have none.
+    pub name: String,
+    /// The id revisions record as their author.
+    pub id: String,
+}
+
 /// What a status call reports, copied out of its events, which live only for their callback.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StatusMessage {
@@ -141,7 +150,7 @@ pub enum StatusMessage {
     /// How far a long change has got, and the fraction of it done where the library reports one.
     Progress(String, Option<f32>),
     /// The user the instance's remote knows this client as, or `None` when signed out.
-    User(Option<String>),
+    User(Option<User>),
     Revision(RevisionSummary),
     File(FileRow),
     /// The call finished: `Err` carries the library's error message.
@@ -195,9 +204,12 @@ impl StatusMessage {
                 format!("Uploading {}/{} fragments", data.complete, data.count),
                 fraction(data.complete, data.count),
             )),
-            LoreEvent::AuthUserInfo(data) => Some(Self::User(Some(match data.name.as_str() {
-                "" => data.id.as_str().to_owned(),
-                name => name.to_owned(),
+            LoreEvent::AuthUserInfo(data) => Some(Self::User(Some(User {
+                name: match data.name.as_str() {
+                    "" => data.id.as_str().to_owned(),
+                    name => name.to_owned(),
+                },
+                id: data.id.as_str().to_owned(),
             }))),
             LoreEvent::Complete(data) => Some(Self::Complete(if data.status == 0 {
                 Ok(())
@@ -237,7 +249,7 @@ pub struct StatusModel {
     /// The last progress the running call reported.
     pub note: Option<(String, Option<f32>)>,
     /// The signed-in user, once a call has read it.
-    pub user: Option<String>,
+    pub user: Option<User>,
 }
 
 impl StatusModel {

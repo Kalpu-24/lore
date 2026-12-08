@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT
 use lore::interface::LoreFileAction;
 use lore_desktop::history::ChangeRow;
+use lore_desktop::history::EXPANDED_LINES;
 use lore_desktop::history::HistoryMessage;
 use lore_desktop::history::HistoryModel;
 use lore_desktop::history::RevisionRow;
 use lore_desktop::status::Progress;
+use lore_desktop::status::User;
 
 fn revision(number: u64) -> HistoryMessage {
     HistoryMessage::Revision(RevisionRow {
@@ -84,10 +86,60 @@ fn a_new_history_clears_the_last_one_and_its_selection() {
     model.select(0);
     model.apply_changes(change("a"));
 
+    model.toggle_expanded(0);
+
     model.start();
     assert!(model.revisions.is_empty());
     assert!(model.selected_revision().is_none());
     assert!(model.changes.is_empty());
+    assert!(model.expanded.is_empty());
     assert_eq!(model.changes_progress, Progress::Idle);
     assert_eq!(model.progress, Progress::Running);
+}
+
+#[test]
+fn an_expanded_revision_takes_a_line_per_message_line_up_to_the_limit() {
+    let mut model = HistoryModel::default();
+    model.start();
+    for message in [
+        "Summary only\n",
+        "Summary\n\nBody line\n",
+        &"line\n".repeat(40),
+    ] {
+        model.apply(revision(1));
+        model.apply(HistoryMessage::Message(message.to_owned()));
+    }
+    assert!(!model.revisions[0].has_description());
+    assert!(model.revisions[1].has_description());
+    assert_eq!(model.row_lines(1), 1);
+    for index in 0..3 {
+        model.toggle_expanded(index);
+    }
+    // A trailing line ending adds no line.
+    assert_eq!(model.row_lines(0), 1);
+    assert_eq!(model.row_lines(1), 3);
+    assert_eq!(model.row_lines(2), EXPANDED_LINES);
+    model.toggle_expanded(1);
+    assert_eq!(model.row_lines(1), 1);
+}
+
+#[test]
+fn a_revision_is_yours_when_its_author_is_the_signed_in_id() {
+    let mut model = HistoryModel::default();
+    model.start();
+    model.apply(revision(1));
+    model.apply(HistoryMessage::CreatedBy("ada-1".to_owned()));
+    let row = &model.revisions[0];
+    let user = |id: &str| User {
+        name: "Ada".to_owned(),
+        id: id.to_owned(),
+    };
+    assert!(row.made_by(Some(&user("ada-1"))));
+    // The name a user shows is not what revisions record.
+    assert!(!row.made_by(Some(&user("Ada"))));
+    assert!(!row.made_by(None));
+    // A revision with no author is no one's.
+    let mut anonymous = row.clone();
+    anonymous.created_by.clear();
+    assert!(!anonymous.made_by(Some(&user(""))));
 }

@@ -106,8 +106,14 @@ million-row lists, and one native binary. In build order, foundations first:
       on disk, as `lore file reset` does. Checked by hand on a local-only repository: folder
       checkboxes over modified, added and deleted files and a deleted folder, a two-part commit
       message read back from the history, and Revert all.
-- [ ] Revisions: another branch's history through a branch selector, descriptions expanded in
-      place, "You" for your own revisions, and sync to a chosen revision.
+- [x] Revisions: another branch's history through a branch selector, descriptions expanded in
+      place, "You" for your own revisions, and sync to a chosen revision. A revision with more
+      than a summary has an arrow that shows up to 12 lines of its message in the list. "You"
+      matches the signed-in user's id against the revision's author; a local-only repository
+      records none. Sync to this revision asks first and works on the current branch's history;
+      the library refuses it while files are modified, and Sync returns to the latest. Checked by
+      hand on a local-only repository: a second branch's history, a sync to the first revision
+      and back, and the refusal with a local edit.
 - [ ] Branches: a parent branch and name rules on create, a branch switcher in the toolbar that
       waits while files are staged, a conflict check before a merge is confirmed, and tags for
       the default, current, local and remote branches.
