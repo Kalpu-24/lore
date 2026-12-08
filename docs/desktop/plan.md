@@ -68,10 +68,8 @@ This fork is for personal use: no upstream review, sign-off or LEP acceptance ga
 
 ## Phase 5 — Ship
 
-- [x] Packaging per platform; CI build of the client. `.github/workflows/desktop.yml` runs the
-      client's unit tests and release build on Linux, Windows and macOS for pushes to `main` and
-      pull requests, and keeps a `.zip` or `.tar.gz` of the binary and licence per platform as a
-      run artifact. A release build on Windows opens no console window. Installers, signing and a
+- [ ] Packaging per platform; CI build of the client. Not done: the fork carries no workflow for
+      the client. A release build on Windows opens no console window. Installers, signing and a
       macOS application bundle are left for when the client ships to others.
 - [x] Docs: how-to page and tutorial; release note in `docs/release-notes/`.
       `docs/how-to/build-and-run-the-desktop-client.md`,

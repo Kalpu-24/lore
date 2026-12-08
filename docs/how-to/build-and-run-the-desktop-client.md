@@ -57,13 +57,6 @@ instance to open.
 The client opens on the instance, with its branch, its remote state and its changed files in the
 **Changes** view.
 
-## Prebuilt archives
-
-The **Desktop client** workflow builds the client on Linux, Windows and macOS for every push to
-`main` and every pull request that changes code. Each run keeps an archive per platform, holding the
-binary and the licence, under its **Artifacts**. The archives aren't signed, and the macOS one holds
-a bare binary rather than an application bundle.
-
 ## See also
 
 - [Work in the desktop client](../tutorials/work-in-the-desktop-client.md) — the daily loop in the
