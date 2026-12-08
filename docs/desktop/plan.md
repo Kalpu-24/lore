@@ -146,7 +146,14 @@ million-row lists, and one native binary. In build order, foundations first:
       diverged branch, a view that drops a folder and its clearing, a force sync over an edit,
       and a local-only repository. Not checked: the banner, as the local server runs without
       auth.
-- [ ] Watch the working tree and scan on its own after a save; Add to ignore from the tree.
+- [x] Watch the working tree and scan on its own after a save; Add to ignore from the tree. There
+      is no file watcher, which would be a new dependency: the tab in view scans when the window
+      gains focus and when it comes into view, which is when a save made in another program
+      reaches the client. A save while the client keeps focus waits for Scan. A new file or
+      folder not yet staged has, on right-click in the tree, Add to .loreignore and Ignore on
+      this instance only (`.lore/ignore`), each a rule from the root with the filter syntax's
+      special characters escaped; the tab scans after. Checked by hand on a local-only
+      repository: a folder and a file named `a[1]!.txt` leave the status once ignored.
 - [ ] Branch graph.
 - [ ] Installers per platform, and updates.
 - [ ] Extensions: decide what plays the part of Epic's plugins in a native client.

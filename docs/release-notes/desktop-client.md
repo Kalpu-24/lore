@@ -5,8 +5,9 @@ type: feature
 - `lore-desktop`: Added a graphical desktop client for Windows, macOS and Linux, built from this
   repository on the `lore` library. It opens repository instances in tabs it remembers, from a
   home page that also creates local repositories and clones from named remotes. It browses the
-  working tree with each change marked, and previews text, Markdown and images, or a changed
-  file's diff. It covers the daily loop: status with scan, stage, unstage, revert and commit;
+  working tree with each change marked, adds new files to an ignore file, and previews text,
+  Markdown and images, or a changed file's diff. It scans for changes when its window gains
+  focus. It covers the daily loop: status with scan, stage, unstage, revert and commit;
   sync and push with progress, force sync and force push behind a confirmation, and an editable
   view; history with each revision's files and side-by-side diffs; branches with create, switch
   and merge, resolving conflicts in a three-way editor, by keeping mine or theirs, or aborting,

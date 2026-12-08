@@ -119,9 +119,10 @@ impl LoreDesktop {
         let focused = ui.input(|input| input.focused);
         let gained_focus = focused && !self.focused;
         self.focused = focused;
-        for tab in &mut self.tabs {
+        let active = self.active;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             if gained_focus {
-                tab.focused();
+                tab.focused(index == active);
             }
             tab.drain_messages(&ctx, &self.library);
             if let Some(path) = tab.take_newly_read() {
@@ -133,6 +134,9 @@ impl LoreDesktop {
             self.tab_bar(ui);
             ui.add_space(2.0);
         });
+        if self.active != active && self.active < self.tabs.len() {
+            self.tabs[self.active].focused(true);
+        }
         self.tabs[self.active].show(ui, &mut self.library);
     }
 }

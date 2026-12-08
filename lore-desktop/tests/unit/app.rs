@@ -80,6 +80,22 @@ fn closing_a_tab_keeps_the_active_one_in_view() {
     assert_eq!(app.active, 0);
 }
 
+#[test]
+fn focus_scans_the_open_tab_in_view_alone() {
+    let mut app = LoreDesktop::new(paths(&["a", "b", ""]), Some("a".to_owned()));
+    app.tabs
+        .push(lore_desktop::instance::Instance::new(String::new()));
+    for (index, tab) in app.tabs.iter_mut().enumerate() {
+        tab.focused(index == 0);
+    }
+    assert!(app.tabs[0].scan_pending);
+    assert!(!app.tabs[1].scan_pending);
+    // A tab with no repository yet has nothing to scan.
+    let last = app.tabs.len() - 1;
+    app.tabs[last].focused(true);
+    assert!(!app.tabs[last].scan_pending);
+}
+
 /// Draws `frames` frames of a 960 × 640 window, and returns the shapes the last one drew and the
 /// mean time of a frame.
 fn draw(app: &mut LoreDesktop, frames: u32) -> (usize, Duration) {

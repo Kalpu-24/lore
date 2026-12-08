@@ -3,10 +3,12 @@
 use lore::interface::LoreFileAction;
 use lore_base::test_util::TempDir;
 use lore_desktop::files::FileTree;
+use lore_desktop::files::IgnoreFile;
 use lore_desktop::files::PREVIEW_CAP;
 use lore_desktop::files::Preview;
 use lore_desktop::files::Staged;
 use lore_desktop::files::TextPreview;
+use lore_desktop::files::add_ignore_rule;
 use lore_desktop::files::read_preview;
 use lore_desktop::status::FileRow;
 use lore_desktop::status::Section;
@@ -299,4 +301,30 @@ fn a_checkbox_takes_the_changes_under_its_path_alone() {
     assert_eq!(tree.changed_under("a", true), ["a/staged.txt"]);
     assert_eq!(tree.changed_under("a/one.txt", false), ["a/one.txt"]);
     assert_eq!(tree.staged("a/conflict.txt"), Some(Staged::All));
+}
+
+#[test]
+fn ignore_rules_are_appended_from_the_root_and_escaped() {
+    let dir = TempDir::new("desktop-ignore-");
+    std::fs::create_dir(dir.path().join(".lore")).unwrap();
+    // An existing file without a final newline keeps its last rule whole.
+    std::fs::write(dir.path().join(".loreignore"), "*.tmp").unwrap();
+    add_ignore_rule(dir.path(), IgnoreFile::Shared, "build", true).unwrap();
+    add_ignore_rule(dir.path(), IgnoreFile::Shared, "a/[1]*?.txt", false).unwrap();
+    add_ignore_rule(dir.path(), IgnoreFile::Shared, r"!#{x,y}\", false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".loreignore")).unwrap(),
+        r"*.tmp
+/build/
+/a/\[1\]\*\?.txt
+/\!\#\{x,y\}\\
+"
+    );
+
+    // The instance's own file is made when missing.
+    add_ignore_rule(dir.path(), IgnoreFile::Instance, "local.log", false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".lore/ignore")).unwrap(),
+        "/local.log\n"
+    );
 }

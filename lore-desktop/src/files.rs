@@ -398,3 +398,48 @@ pub fn read_preview(path: &Path) -> Preview {
     let markdown = matches!(extension.as_str(), "md" | "markdown");
     Preview::Text(TextPreview::new(text, cut, markdown))
 }
+
+/// Which ignore file a rule goes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IgnoreFile {
+    /// `.loreignore` at the root, committed to share it.
+    Shared,
+    /// `.lore/ignore`, for this instance alone.
+    Instance,
+}
+
+/// Adds to `file` below `root` the rule that ignores the file or folder `path`, from the root,
+/// with the filter syntax's special characters escaped so the rule matches the name as it is.
+pub fn add_ignore_rule(
+    root: &Path,
+    file: IgnoreFile,
+    path: &str,
+    folder: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let target = match file {
+        IgnoreFile::Shared => root.join(".loreignore"),
+        IgnoreFile::Instance => root.join(".lore").join("ignore"),
+    };
+    let ends_open = match std::fs::read(&target) {
+        Ok(bytes) => bytes.last().is_some_and(|last| *last != b'\n'),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    let mut rule = String::from(if ends_open { "\n/" } else { "/" });
+    for c in path.chars() {
+        if "\\*?[]{}!#".contains(c) {
+            rule.push('\\');
+        }
+        rule.push(c);
+    }
+    if folder {
+        rule.push('/');
+    }
+    rule.push('\n');
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(target)?
+        .write_all(rule.as_bytes())
+}

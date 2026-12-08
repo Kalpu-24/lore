@@ -34,11 +34,13 @@ use crate::diff::DiffMessage;
 use crate::diff::DiffModel;
 use crate::diff::RowKind;
 use crate::files::FileTree;
+use crate::files::IgnoreFile;
 use crate::files::Mark;
 use crate::files::PREVIEW_CAP;
 use crate::files::Preview;
 use crate::files::Staged;
 use crate::files::TextPreview;
+use crate::files::add_ignore_rule;
 use crate::files::read_preview;
 use crate::history::EXPANDED_LINES;
 use crate::history::HistoryMessage;
@@ -143,6 +145,8 @@ pub struct Instance {
     still_marked: Vec<String>,
     /// The view filter's rules being edited, while the view dialog is open.
     view_rules: Option<String>,
+    /// A scan waits for the running call to finish.
+    scan_pending: bool,
 }
 
 impl Drop for Instance {
@@ -201,6 +205,7 @@ impl Instance {
             conflict: None,
             still_marked: Vec::new(),
             view_rules: None,
+            scan_pending: false,
             instance_path,
         }
     }
@@ -287,9 +292,13 @@ impl Instance {
         self.live.live = Live::Off;
     }
 
-    /// The window gained focus.
-    pub fn focused(&mut self) {
+    /// The window gained focus, or the tab came into view when `shown`. Without notifications the
+    /// views may be out of date, and the tab in view scans for files saved elsewhere meanwhile.
+    // ponytail: no file watcher, so a save while the window keeps focus waits for Scan or the
+    // next focus; watch the tree (the `notify` crate) if that proves too late.
+    pub fn focused(&mut self, shown: bool) {
         self.live.focused();
+        self.scan_pending |= shown && self.opened;
     }
 
     /// Reads the status and every view the tab has read before, as Refresh does.
@@ -647,9 +656,17 @@ impl Instance {
             self.load_locks(ctx);
         }
         drain(&mut self.live_messages, |message| self.live.apply(message));
-        // A change the remote reported waits for the tab's own call to finish, so none is lost.
-        if !self.status.is_running() && self.live.take_stale() {
-            self.refresh_views(ctx);
+        // A change the remote reported, or a scan asked for, waits for the tab's own call to
+        // finish, so none is lost. A scan started first reads the status for the refresh, whose
+        // own status read is then skipped.
+        if !self.status.is_running() {
+            let stale = self.live.take_stale();
+            if std::mem::take(&mut self.scan_pending) {
+                self.run(ctx, true, Change::None);
+            }
+            if stale {
+                self.refresh_views(ctx);
+            }
         }
     }
 
@@ -2036,6 +2053,7 @@ impl Instance {
         ui.separator();
         let mut clicked = None;
         let mut checked = None;
+        let mut ignore = None;
         let idle = !self.status.is_running();
         let tree = &self.tree;
         let warn = ui.visuals().warn_fg_color;
@@ -2088,11 +2106,41 @@ impl Instance {
                             }
                         }
                     });
-                    if row.response().clicked() {
+                    let response = row.response();
+                    if response.clicked() {
                         clicked = Some((entry.path.clone(), entry.folder, entry.mark));
                     }
+                    // Ignore rules apply only to paths Lore doesn't track: new and unstaged.
+                    let untracked = entry
+                        .mark
+                        .is_some_and(|mark| mark.action == LoreFileAction::Add && !mark.staged);
+                    response.context_menu(|ui| {
+                        for (label, file) in [
+                            ("Add to .loreignore", IgnoreFile::Shared),
+                            ("Ignore on this instance only", IgnoreFile::Instance),
+                        ] {
+                            let add = ui
+                                .add_enabled(idle && untracked, egui::Button::new(label))
+                                .on_disabled_hover_text(
+                                    "Ignore rules apply only to new files not yet staged",
+                                );
+                            if add.clicked() {
+                                ignore = Some((entry.path.clone(), entry.folder, file));
+                            }
+                        }
+                    });
                 });
             });
+        if let Some((path, folder, file)) = ignore {
+            let root = std::path::Path::new(self.instance_path.trim());
+            match add_ignore_rule(root, file, &path, folder) {
+                Ok(()) => self.run(ui.ctx(), true, Change::None),
+                Err(err) => self.status.apply(StatusMessage::Complete(Err(format!(
+                    "could not add {path} to the ignore file: {err}"
+                )))),
+            }
+            return;
+        }
         if let Some((path, staged)) = checked {
             let change = match staged {
                 Staged::All => Change::Unstage(self.tree.changed_under(&path, true)),

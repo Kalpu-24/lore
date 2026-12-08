@@ -29,7 +29,8 @@ refresh on its own when someone else pushes.
    echo "Hello, Lore" > ~/my-project/hello.txt
    ```
 
-   In the client, press **Scan**. `hello.txt` appears under **Not staged**. Press **Stage all**, and
+   Switch back to the client, which scans for changes when its window gains focus (press **Scan**
+   if it kept focus). `hello.txt` appears under **Not staged**. Press **Stage all**, and
    it moves to **Staged**; ticking or clearing a file's checkbox stages or unstages that file
    alone. Type a **Summary**, such as `Add hello`, and press **Commit to main**. The remote line
    now reads **Ahead of remote**.
@@ -121,8 +122,9 @@ at once.
 
 ### Stage all doesn't stage a new file
 
-**Stage all** stages the changes Lore already knows about. Press **Scan** first, so a file changed
-outside Lore is listed, then stage it.
+**Stage all** stages the changes Lore already knows about. A file changed outside Lore is listed
+once the client scans, which it does when its window gains focus. If the client kept focus while
+the file changed, press **Scan** first, then stage it.
 
 ## Next steps
 
