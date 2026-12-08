@@ -115,6 +115,8 @@ pub struct HistoryModel {
     pub changes_progress: Progress,
     /// The indexes of the revisions whose whole message the list shows.
     pub expanded: BTreeSet<usize>,
+    /// The graph beside each revision, laid out once the history is read.
+    pub graph: Vec<GraphRow>,
 }
 
 impl HistoryModel {
@@ -122,6 +124,7 @@ impl HistoryModel {
     pub fn start(&mut self) {
         self.revisions.clear();
         self.expanded.clear();
+        self.graph.clear();
         self.selected = None;
         self.changes.clear();
         self.changes_progress = Progress::Idle;
@@ -136,7 +139,10 @@ impl HistoryModel {
             (HistoryMessage::Message(text), Some(row)) => row.message = text,
             (HistoryMessage::Timestamp(time), Some(row)) => row.timestamp = Some(time),
             (HistoryMessage::CreatedBy(user), Some(row)) => row.created_by = user,
-            (HistoryMessage::Complete(Ok(())), _) => self.progress = Progress::Done,
+            (HistoryMessage::Complete(Ok(())), _) => {
+                self.graph = graph(&self.revisions);
+                self.progress = Progress::Done;
+            }
             (HistoryMessage::Complete(Err(error)), _) => self.progress = Progress::Failed(error),
             // Metadata before any revision, and changes, belong to no row of the list.
             _ => {}
@@ -169,6 +175,44 @@ impl HistoryModel {
         self.revisions.get(self.selected?)
     }
 
+    /// The other parents of the merges listed that are not listed themselves, newest merge first.
+    /// A branch's history follows its own line, so these lead to the branches merged in.
+    pub fn merged_parents(&self) -> Vec<String> {
+        let listed: BTreeSet<&str> = self.revisions.iter().map(|r| r.revision.as_str()).collect();
+        let mut parents: Vec<String> = Vec::new();
+        for parent in self.revisions.iter().flat_map(|r| r.parents.iter().skip(1)) {
+            if !listed.contains(parent.as_str()) && !parents.contains(parent) {
+                parents.push(parent.clone());
+            }
+        }
+        parents
+    }
+
+    /// Inserts `rows`, a merged branch's revisions read from `parent` down, after the merge that
+    /// has `parent` as its other parent, leaving out those listed already. The selection and the
+    /// expanded rows stay on their revisions, and the graph is laid out again.
+    pub fn insert_merged(&mut self, parent: &str, rows: Vec<RevisionRow>) {
+        let Some(merge) = self
+            .revisions
+            .iter()
+            .position(|r| r.parents.iter().skip(1).any(|p| p == parent))
+        else {
+            return;
+        };
+        let listed: BTreeSet<String> = self.revisions.iter().map(|r| r.revision.clone()).collect();
+        let rows: Vec<RevisionRow> = rows
+            .into_iter()
+            .filter(|row| !listed.contains(&row.revision))
+            .collect();
+        let at = merge + 1;
+        let count = rows.len();
+        let shift = |index: usize| if index >= at { index + count } else { index };
+        self.selected = self.selected.map(shift);
+        self.expanded = self.expanded.iter().map(|&index| shift(index)).collect();
+        self.revisions.splice(at..at, rows);
+        self.graph = graph(&self.revisions);
+    }
+
     /// Shows the revision at `index` with its whole message, or with its summary alone if it was.
     pub fn toggle_expanded(&mut self, index: usize) {
         if !self.expanded.remove(&index) {
@@ -194,6 +238,79 @@ impl HistoryModel {
 /// The most lines of a message an expanded revision shows in the list; the details below it show
 /// the rest.
 pub const EXPANDED_LINES: usize = 12;
+
+/// The graph beside one revision of the list: lanes, numbered from the left, each the line of
+/// revisions down to a parent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GraphRow {
+    /// The lane the revision's node is drawn in.
+    pub node: usize,
+    /// The lines in the row's upper half, from a lane at the top to a lane at the node's height.
+    pub upper: Vec<(usize, usize)>,
+    /// The lines in the row's lower half, from a lane at the node's height to a lane at the
+    /// bottom.
+    pub lower: Vec<(usize, usize)>,
+}
+
+/// Lays out the graph of `revisions`, newest first: each revision joins the lanes that led to
+/// it, continues in its lane to its first parent, and opens a lane to each other parent. A parent
+/// outside the list runs to the bottom of the list.
+#[lore_macro::test_pub]
+pub fn graph(revisions: &[RevisionRow]) -> Vec<GraphRow> {
+    // Each lane holds the revision it leads down to; `None` is free.
+    let mut lanes: Vec<Option<&str>> = Vec::new();
+    let mut rows = Vec::with_capacity(revisions.len());
+    for revision in revisions {
+        let here = Some(revision.revision.as_str());
+        let node = lanes
+            .iter()
+            .position(|lane| *lane == here)
+            .or_else(|| lanes.iter().position(Option::is_none))
+            .unwrap_or(lanes.len());
+        if node == lanes.len() {
+            lanes.push(None);
+        }
+        let mut row = GraphRow {
+            node,
+            ..GraphRow::default()
+        };
+        for (lane, leads_to) in lanes.iter_mut().enumerate() {
+            match *leads_to {
+                Some(_) if *leads_to == here => {
+                    row.upper.push((lane, node));
+                    *leads_to = None;
+                }
+                Some(_) => row.upper.push((lane, lane)),
+                None => {}
+            }
+        }
+        for (index, parent) in revision.parents.iter().enumerate() {
+            let parent = Some(parent.as_str());
+            let lane = if index == 0 && lanes[node].is_none() {
+                node
+            } else if let Some(lane) = lanes.iter().position(|lane| *lane == parent) {
+                lane
+            } else if let Some(free) = lanes.iter().position(Option::is_none) {
+                free
+            } else {
+                lanes.push(None);
+                lanes.len() - 1
+            };
+            lanes[lane] = parent;
+            row.lower.push((node, lane));
+        }
+        for (lane, leads_to) in lanes.iter().enumerate() {
+            if leads_to.is_some() && !row.lower.iter().any(|(_, to)| *to == lane) {
+                row.lower.push((lane, lane));
+            }
+        }
+        while lanes.last().is_some_and(Option::is_none) {
+            lanes.pop();
+        }
+        rows.push(row);
+    }
+    rows
+}
 
 impl RevisionRow {
     /// Whether the message holds more than its summary.

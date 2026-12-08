@@ -154,7 +154,15 @@ million-row lists, and one native binary. In build order, foundations first:
       this instance only (`.lore/ignore`), each a rule from the root with the filter syntax's
       special characters escaped; the tab scans after. Checked by hand on a local-only
       repository: a folder and a file named `a[1]!.txt` leave the status once ignored.
-- [ ] Branch graph.
+- [x] Branch graph. A Graph column in History draws each revision's node and the lines to its
+      parents in lanes. A branch's history follows its own line, so once it is read the client
+      reads each merged branch (up to 20, each from the merge's other parent down to its branch
+      point, up to 200 revisions) and lists those revisions after their merge, where they take a
+      lane that joins the main line at the branch point. Only one level is read: a branch merged
+      into a merged branch keeps a lane that runs to the bottom. Checked by hand against a local
+      `loreserver`: a feature branch of two revisions merged into main lays out in a second lane
+      that joins at the base. Seen there, not fixed: the merge revision's message reads empty
+      in the client's history, while the CLI shows it.
 - [ ] Installers per platform, and updates.
 - [ ] Extensions: decide what plays the part of Epic's plugins in a native client.
 

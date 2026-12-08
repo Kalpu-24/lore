@@ -3,9 +3,11 @@
 use lore::interface::LoreFileAction;
 use lore_desktop::history::ChangeRow;
 use lore_desktop::history::EXPANDED_LINES;
+use lore_desktop::history::GraphRow;
 use lore_desktop::history::HistoryMessage;
 use lore_desktop::history::HistoryModel;
 use lore_desktop::history::RevisionRow;
+use lore_desktop::history::graph;
 use lore_desktop::status::Progress;
 use lore_desktop::status::User;
 
@@ -15,6 +17,100 @@ fn revision(number: u64) -> HistoryMessage {
         revision: format!("r{number}"),
         ..Default::default()
     })
+}
+
+/// A revision named `name` with these parents.
+fn node(name: &str, parents: &[&str]) -> RevisionRow {
+    RevisionRow {
+        revision: name.to_owned(),
+        parents: parents.iter().map(|parent| (*parent).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+fn row(node: usize, upper: &[(usize, usize)], lower: &[(usize, usize)]) -> GraphRow {
+    GraphRow {
+        node,
+        upper: upper.to_vec(),
+        lower: lower.to_vec(),
+    }
+}
+
+#[test]
+fn a_line_of_revisions_takes_one_lane() {
+    let rows = graph(&[node("c", &["b"]), node("b", &["a"]), node("a", &[])]);
+    assert_eq!(
+        rows,
+        [
+            row(0, &[], &[(0, 0)]),
+            row(0, &[(0, 0)], &[(0, 0)]),
+            row(0, &[(0, 0)], &[]),
+        ]
+    );
+}
+
+#[test]
+fn a_merge_opens_a_lane_that_rejoins_at_the_branch_point() {
+    // m merges f into b; f and b both come from a.
+    let rows = graph(&[
+        node("m", &["b", "f"]),
+        node("f", &["a"]),
+        node("b", &["a"]),
+        node("a", &[]),
+    ]);
+    assert_eq!(
+        rows,
+        [
+            row(0, &[], &[(0, 0), (0, 1)]),
+            // f sits in the merge's lane, beside the main line.
+            row(1, &[(0, 0), (1, 1)], &[(1, 1), (0, 0)]),
+            row(0, &[(0, 0), (1, 1)], &[(0, 0), (1, 1)]),
+            // Both lanes lead to a, and join there.
+            row(0, &[(0, 0), (1, 0)], &[]),
+        ]
+    );
+}
+
+#[test]
+fn a_parent_outside_the_list_runs_to_the_bottom() {
+    let rows = graph(&[node("m", &["b", "elsewhere"]), node("b", &[])]);
+    assert_eq!(rows[0], row(0, &[], &[(0, 0), (0, 1)]));
+    assert_eq!(rows[1], row(0, &[(0, 0), (1, 1)], &[(1, 1)]));
+}
+
+#[test]
+fn a_merged_branch_is_read_into_the_list_after_its_merge() {
+    let mut model = HistoryModel {
+        revisions: vec![
+            node("top", &["m"]),
+            node("m", &["b", "f2"]),
+            node("b", &["a"]),
+            node("a", &[]),
+        ],
+        selected: Some(2),
+        ..Default::default()
+    };
+    model.expanded.insert(0);
+    model.expanded.insert(3);
+    assert_eq!(model.merged_parents(), ["f2"]);
+
+    // The read reaches the branch point, which is listed already.
+    model.insert_merged(
+        "f2",
+        vec![node("f2", &["f1"]), node("f1", &["a"]), node("a", &[])],
+    );
+    let names: Vec<&str> = model
+        .revisions
+        .iter()
+        .map(|r| r.revision.as_str())
+        .collect();
+    assert_eq!(names, ["top", "m", "f2", "f1", "b", "a"]);
+    assert_eq!(model.selected, Some(4));
+    assert_eq!(model.expanded.iter().copied().collect::<Vec<_>>(), [0, 5]);
+    assert!(model.merged_parents().is_empty());
+    // The merged branch takes the second lane, which joins the first at the branch point.
+    assert_eq!(model.graph[2].node, 1);
+    assert_eq!(model.graph[5].upper, [(0, 0), (1, 0)]);
 }
 
 fn change(path: &str) -> HistoryMessage {

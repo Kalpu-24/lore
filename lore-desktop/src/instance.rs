@@ -43,6 +43,7 @@ use crate::files::TextPreview;
 use crate::files::add_ignore_rule;
 use crate::files::read_preview;
 use crate::history::EXPANDED_LINES;
+use crate::history::GraphRow;
 use crate::history::HistoryMessage;
 use crate::history::HistoryModel;
 use crate::home::HomeAction;
@@ -71,6 +72,13 @@ const ROW_HEIGHT: f32 = 18.0;
 
 /// The most characters a commit summary takes, so it fits one line of a revision list.
 const SUMMARY_LIMIT: usize = 72;
+
+/// The width of one lane of the history's graph.
+const LANE_WIDTH: f32 = 12.0;
+
+/// The most merged branches the history reads for its graph, and the most revisions of each.
+const MERGED_BRANCHES: usize = 20;
+const MERGED_LIMIT: u32 = 200;
 
 /// Why what needs a remote is off for a repository with only local data.
 const NO_REMOTE: &str = "This repository has only local data: there is no remote";
@@ -104,6 +112,12 @@ pub struct Instance {
     history_branch: String,
     /// Messages of the running history call.
     history_messages: Option<mpsc::Receiver<HistoryMessage>>,
+    /// The other parents of merges in the history whose branches are still to be read.
+    merged_queue: Vec<String>,
+    /// The parent whose branch is being read, and what has been read of it.
+    merged_parent: String,
+    merged_read: HistoryModel,
+    merged_messages: Option<mpsc::Receiver<HistoryMessage>>,
     /// Messages of the running info call on the selected revision.
     changes_messages: Option<mpsc::Receiver<HistoryMessage>>,
     /// The diff shown beside the view it was opened from.
@@ -180,6 +194,10 @@ impl Instance {
             history: HistoryModel::default(),
             history_branch: String::new(),
             history_messages: None,
+            merged_queue: Vec::new(),
+            merged_parent: String::new(),
+            merged_read: HistoryModel::default(),
+            merged_messages: None,
             changes_messages: None,
             diff: None,
             diff_messages: None,
@@ -441,6 +459,8 @@ impl Instance {
         }
         let (sink, receiver) = repainting_channel(ctx);
         self.history.start();
+        self.merged_queue.clear();
+        self.merged_messages = None;
         let args = LoreRevisionHistoryArgs {
             branch: self.history_branch.as_str().into(),
             ..Default::default()
@@ -458,6 +478,34 @@ impl Instance {
                 "could not start a thread: {err}"
             )))),
         }
+    }
+
+    /// Reads the revisions of the next branch merged into the history, from the merge's other
+    /// parent down to its branch point, for the graph to show beside its own line.
+    fn read_next_merged(&mut self, ctx: &egui::Context) {
+        if self.merged_queue.is_empty() {
+            return;
+        }
+        let parent = self.merged_queue.remove(0);
+        let (sink, receiver) = repainting_channel(ctx);
+        self.merged_read = HistoryModel::default();
+        self.merged_read.start();
+        let args = LoreRevisionHistoryArgs {
+            revision: parent.as_str().into(),
+            only_branch: 1,
+            length: MERGED_LIMIT,
+            ..Default::default()
+        };
+        let spawned = spawn_read(
+            self.path(),
+            args.into(),
+            HistoryMessage::from_event,
+            |error| HistoryMessage::Complete(Err(error)),
+            sink,
+        );
+        self.merged_parent = parent;
+        // A read that cannot start leaves that branch out of the graph.
+        self.merged_messages = spawned.ok().map(|_| receiver);
     }
 
     /// Selects the revision at `index` and reads the files it changed against its parent.
@@ -603,6 +651,21 @@ impl Instance {
             self.history.apply(HistoryMessage::Complete(Err(
                 "the call ended without reporting".to_owned(),
             )));
+        }
+        if finished && self.history.progress == Progress::Done {
+            // ponytail: one level of merges, the first MERGED_BRANCHES; a branch merged into a
+            // merged branch keeps a lane that runs to the bottom.
+            self.merged_queue = self.history.merged_parents();
+            self.merged_queue.truncate(MERGED_BRANCHES);
+            self.read_next_merged(ctx);
+        }
+        let read = &mut self.merged_read;
+        if drain(&mut self.merged_messages, |message| read.apply(message)) {
+            if self.merged_read.progress == Progress::Done {
+                let rows = std::mem::take(&mut self.merged_read.revisions);
+                self.history.insert_merged(&self.merged_parent, rows);
+            }
+            self.read_next_merged(ctx);
         }
         let finished = drain(&mut self.changes_messages, |message| {
             self.history.apply_changes(message);
@@ -1409,10 +1472,23 @@ impl Instance {
         let mut toggled = None;
         let history = &self.history;
         let user = self.status.user.as_ref();
+        let lanes = history
+            .graph
+            .iter()
+            .flat_map(|row| row.lower.iter().chain(&row.upper).map(|(_, to)| to + 1))
+            .max()
+            .unwrap_or(0);
         let draw = |mut row: egui_extras::TableRow<'_, '_>| {
             let index = row.index();
             let revision = &history.revisions[index];
             row.set_selected(history.selected == Some(index));
+            if lanes > 0 {
+                row.col(|ui| {
+                    if let Some(graph) = history.graph.get(index) {
+                        graph_cell(ui, graph);
+                    }
+                });
+            }
             row.col(|ui| {
                 ui.label(revision.number.to_string());
             });
@@ -1450,15 +1526,21 @@ impl Instance {
                 clicked = Some(index);
             }
         };
-        let table = TableBuilder::new(ui)
+        let mut table = TableBuilder::new(ui)
             .striped(true)
-            .sense(egui::Sense::click())
+            .sense(egui::Sense::click());
+        if lanes > 0 {
+            // Wide graphs scroll their lanes out of view rather than squeeze the message.
+            table = table.column(Column::exact((lanes as f32 * LANE_WIDTH).min(240.0)).clip(true));
+        }
+        let titles = ["Graph", "#", "Date", "Created by", "Message"];
+        let table = table
             .column(Column::exact(60.0))
             .column(Column::exact(130.0))
             .column(Column::exact(140.0))
             .column(Column::remainder())
             .header(ROW_HEIGHT, |mut header| {
-                for title in ["#", "Date", "Created by", "Message"] {
+                for &title in &titles[usize::from(lanes == 0)..] {
                     header.col(|ui| {
                         ui.weak(title);
                     });
@@ -2354,6 +2436,45 @@ impl Instance {
             self.conflict = None;
         }
     }
+}
+
+/// Draws one row of the history's graph into its cell: the lines through the row, each in its
+/// lane's colour, and the revision's node.
+fn graph_cell(ui: &mut egui::Ui, graph: &GraphRow) {
+    const COLOURS: [egui::Color32; 6] = [
+        egui::Color32::from_rgb(0x4c, 0x8b, 0xf5),
+        ADDED,
+        egui::Color32::from_rgb(0xe0, 0x8a, 0x2b),
+        egui::Color32::from_rgb(0xb4, 0x5c, 0xd6),
+        egui::Color32::from_rgb(0xd6, 0x4c, 0x5c),
+        egui::Color32::from_rgb(0x3a, 0xb0, 0xb0),
+    ];
+    // Lines run into the spacing between rows, so a lane reads as unbroken.
+    let gap = ui.spacing().item_spacing.y / 2.0;
+    let cell = ui.max_rect();
+    let (top, bottom) = (cell.top() - gap, cell.bottom() + gap);
+    let mid = cell.top() + ROW_HEIGHT / 2.0;
+    let x = |lane: usize| cell.left() + LANE_WIDTH * (lane as f32 + 0.5);
+    let stroke = |lane: usize| egui::Stroke::new(1.5, COLOURS[lane % COLOURS.len()]);
+    let painter = ui.painter();
+    for &(from, to) in &graph.upper {
+        let lane = if from == graph.node { to } else { from };
+        painter.line_segment(
+            [egui::pos2(x(from), top), egui::pos2(x(to), mid)],
+            stroke(lane),
+        );
+    }
+    for &(from, to) in &graph.lower {
+        painter.line_segment(
+            [egui::pos2(x(from), mid), egui::pos2(x(to), bottom)],
+            stroke(to),
+        );
+    }
+    painter.circle_filled(
+        egui::pos2(x(graph.node), mid),
+        3.5,
+        COLOURS[graph.node % COLOURS.len()],
+    );
 }
 
 /// A file's preview: its text, rendered Markdown unless `markdown_source`, its image, or its type
