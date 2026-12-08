@@ -34,7 +34,8 @@ instance to open.
    target/release/lore-desktop ~/my-project
    ```
 
-   Or start the client with no path, type the path into the **Instance** field and press **Refresh**.
+   Or start the client with no path and, under **Add an existing repository**, press
+   **Choose folder…** and pick the instance's root folder.
 
 3. **Open more instances.** Press **+** beside the tabs for another tab, and **×** to close one. The
    client remembers the open instances when it closes, and opens them again next time. It keeps them
@@ -54,8 +55,8 @@ instance to open.
 
 ## Result
 
-The client opens on the instance, with its branch, its remote state and its changed files in the
-**Changes** view.
+The client opens on the instance in its **File browser**, with its branch and its remote state in
+the header and its changed files marked in the tree.
 
 ## See also
 

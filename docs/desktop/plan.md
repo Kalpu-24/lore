@@ -163,6 +163,18 @@ million-row lists, and one native binary. In build order, foundations first:
       `loreserver`: a feature branch of two revisions merged into main lays out in a second lane
       that joins at the base. Seen there, not fixed: the merge revision's message reads empty
       in the client's history, while the CLI shows it.
+- [x] Look and layout of Epic's client, read from its source: a dark theme on its colours (blue
+      accent #0070E0, menus #383838 with a #4C4C4C border, subtle borders #333) and four-pixel
+      spacing; a header with a breadcrumb back to the repositories, the branch switcher, Sync,
+      Push, a Custom view pill when the view leaves paths out, and a settings menu holding
+      Refresh, Scan, Edit view, the forced changes and sign in or out; the repository's name with
+      its state on one line; and tabs for File browser, Revisions, Branches and Locks. The file
+      browser keeps the tree in a left sidebar (a quarter of the window, resizable from 15% to
+      40%) with Commit changes at its foot, and the selected file beside it. Commit changes opens
+      the submit flow: the sidebar holds Back to file browser, the changes by section and the
+      commit message, and clicking a file shows its diff, or a conflict in the editor, beside it.
+      Merges in progress show as a banner. Not matched: Epic's icon font, as egui draws its own
+      glyphs.
 - [ ] Installers per platform, and updates. Waiting on the owner's choices, as each one
       publishes something or needs credentials: where releases are hosted (the fork's GitHub
       Releases, or elsewhere), whether builds are signed (an Authenticode certificate on Windows,

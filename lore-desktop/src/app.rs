@@ -81,10 +81,11 @@ impl LoreDesktop {
                 if title.clicked() {
                     self.active = index;
                 }
-                if ui.small_button("×").on_hover_text("Close").clicked() {
+                let close_button = egui::Button::new(egui::RichText::new("×").weak()).frame(false);
+                if ui.add(close_button).on_hover_text("Close").clicked() {
                     close = Some(index);
                 }
-                ui.separator();
+                ui.add_space(8.0);
             }
             if ui
                 .button("+")
@@ -129,11 +130,13 @@ impl LoreDesktop {
                 self.library.opened(&path);
             }
         }
-        egui::Panel::top("tabs").show(ui, |ui| {
-            ui.add_space(2.0);
-            self.tab_bar(ui);
-            ui.add_space(2.0);
-        });
+        // The tabs sit on the window's darkest shade, above the repository's panels.
+        let frame = egui::Frame::new()
+            .fill(crate::theme::BACKGROUND)
+            .inner_margin(egui::Margin::symmetric(8, 4));
+        egui::Panel::top("tabs")
+            .frame(frame)
+            .show(ui, |ui| self.tab_bar(ui));
         if self.active != active && self.active < self.tabs.len() {
             self.tabs[self.active].focused(true);
         }

@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         options,
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            lore_desktop::theme::apply(&cc.egui_ctx);
             let mut app = LoreDesktop::new(remembered_instances(cc.storage), instance_path)
                 .with_library(remembered_library(cc.storage));
             app.refresh_all(&cc.egui_ctx);

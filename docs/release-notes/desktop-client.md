@@ -3,7 +3,10 @@ type: feature
 ---
 
 - `lore-desktop`: Added a graphical desktop client for Windows, macOS and Linux, built from this
-  repository on the `lore` library. It opens repository instances in tabs it remembers, from a
+  repository on the `lore` library. It follows the look and layout of Epic's desktop client: a
+  dark theme, a header with the branch switcher, Sync, Push and a settings menu, and tabs for the
+  file browser, revisions, branches and locks, with the file browser and the commit flow in a
+  resizable sidebar beside the selected file. It opens repository instances in tabs it remembers, from a
   home page that also creates local repositories and clones from named remotes. It browses the
   working tree with each change marked, adds new files to an ignore file, and previews text,
   Markdown and images, or a changed file's diff. It scans for changes when its window gains

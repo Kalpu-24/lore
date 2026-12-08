@@ -18,4 +18,5 @@ pub mod library;
 pub mod locks;
 pub mod notify;
 pub mod status;
+pub mod theme;
 pub mod worker;

@@ -20,8 +20,11 @@ refresh on its own when someone else pushes.
    target/release/lore-desktop ~/my-project
    ```
 
-   The tab is named after the directory. Under the toolbar the client shows the branch, `main`, its
-   revision, and where it stands against the remote.
+   The tab is named after the directory. The header shows the branch, `main`, in the branch
+   switcher, and beside the repository's name its revision and where it stands against the remote.
+   Below them are the tabs of its views: **File browser**, **Revisions**, **Branches** and
+   **Locks**. The file browser lists the working tree on the left and shows the selected file on
+   the right.
 
 2. **Commit a file.** Create a file in the working tree:
 
@@ -29,13 +32,15 @@ refresh on its own when someone else pushes.
    echo "Hello, Lore" > ~/my-project/hello.txt
    ```
 
-   Switch back to the client, which scans for changes when its window gains focus (press **Scan**
-   if it kept focus). `hello.txt` appears under **Not staged**. Press **Stage all**, and
-   it moves to **Staged**; ticking or clearing a file's checkbox stages or unstages that file
-   alone. Type a **Summary**, such as `Add hello`, and press **Commit to main**. The remote line
-   now reads **Ahead of remote**.
+   Switch back to the client, which scans for changes when its window gains focus (if it kept
+   focus, choose **Scan for changes** from the settings menu, **⚙**). `hello.txt` appears in the
+   tree, marked as added. Press **Commit changes (1)** under the tree. The sidebar now lists the
+   changes, with `hello.txt` under **Not staged**. Press **Stage all**, and it moves to **Staged**;
+   ticking or clearing a file's checkbox stages or unstages that file alone. Type a **Summary**,
+   such as `Add hello`, and press **Commit to main**. The state beside the repository's name now
+   reads **Ahead of remote**.
 
-3. **Push.** Press **Push**. A progress bar shows the upload, and the remote line reads
+3. **Push.** Press **Push**. A progress bar shows the upload, and the state reads
    **In sync with remote**.
 
 4. **Read the history and a diff.** Change the file and commit again:
@@ -44,11 +49,12 @@ refresh on its own when someone else pushes.
    echo "Hello again" >> ~/my-project/hello.txt
    ```
 
-   Press **Scan**, click the `hello.txt` row to select it, and press **Diff**. A panel opens on the
-   right with the working tree against the current revision: the added line is green on the right.
-   Press **Stage 1 selected**, then commit with the summary `Say hello again`.
+   Press **Commit changes (1)** and click the `hello.txt` row. Beside the sidebar the client shows
+   the working tree against the current revision: the added line is green on the right. Press
+   **Stage 1 selected**, then commit with the summary `Say hello again`, and press
+   **← Back to file browser**.
 
-   Press **History**. Both revisions are listed, newest first. Click the newest, then click
+   Press **Revisions**. Both revisions are listed, newest first. Click the newest, then click
    `hello.txt` under **Files changed** to see what that revision changed against its parent.
 
 5. **Branch and merge with a conflict.** Press **Branches**, type `feature` in the name field and
@@ -59,7 +65,8 @@ refresh on its own when someone else pushes.
    echo "Hello from feature" > ~/my-project/hello.txt
    ```
 
-   In **Changes**, press **Scan**, **Stage all**, and commit. Back in **Branches**, select `main`
+   In **File browser**, press **Commit changes (1)**, **Stage all**, and commit. Back in
+   **Branches**, select `main`
    and press **Switch**. Change the same file on `main` and commit it the same way:
 
    ```bash
@@ -67,9 +74,9 @@ refresh on its own when someone else pushes.
    ```
 
    In **Branches**, select `feature` and press **Merge into current**. Both branches changed the
-   same line, so the merge stops with a conflict: **Changes** lists `hello.txt` under **Unmerged**,
-   and a notice reads **Merge in progress**. Select `hello.txt` and press **Resolve in editor**.
-   The conflict shows your line as **Current** and `feature`'s as **Incoming**; press
+   same line, so the merge stops with a conflict: a banner reads **Merge in progress**, and the
+   changes list `hello.txt` under **Unmerged**. Click `hello.txt` to open it in the conflict
+   editor. The conflict shows your line as **Current** and `feature`'s as **Incoming**; press
    **Take incoming**, and the **Result** below holds `feature`'s line. Press
    **Save and mark resolved**. The file moves to **Staged**; commit it to finish the merge.
 
@@ -78,7 +85,7 @@ refresh on its own when someone else pushes.
    > A file resolved by mistake can go back: select it under **Staged** and press **Unresolve 1**.
 
    > [!TIP]
-   > To back out of a merge instead, press **Abort merge…** beside the notice. The client asks
+   > To back out of a merge instead, press **Abort merge…** in the banner. The client asks
    > first, since aborting discards what the merge did.
 
 6. **Lock a file.** Press **Locks**, type `hello.txt` in the path field and press **Lock**. The
@@ -98,13 +105,13 @@ refresh on its own when someone else pushes.
    lore push
    ```
 
-   Without your doing anything, the client's remote line changes to **Behind remote**. Press
-   **Sync** to bring `second.txt` into `~/my-project`.
+   Without your doing anything, the state beside the repository's name changes to
+   **Behind remote**. Press **Sync** to bring `second.txt` into `~/my-project`.
 
 ## Verify
 
-The summary under the toolbar ends with `live`, and **History** lists the revision from the second
-working tree. `~/my-project` holds both files:
+The state beside the repository's name ends with `live`, and **Revisions** lists the revision from
+the second working tree. `~/my-project` holds both files:
 
 ```text
 hello.txt
@@ -115,16 +122,16 @@ second.txt
 
 ### The client doesn't refresh on its own
 
-The summary reads **refreshes when the window gains focus** instead of `live`. The client couldn't
-subscribe to the server's notifications, for example because it's offline; hover over the line for
-the reason. Each time you return to the window it reads everything again, and **Refresh** reads it
-at once.
+The state beside the repository's name doesn't end with `live`. The client couldn't subscribe to
+the server's notifications, for example because it's offline; hover over the time it was updated
+for the reason. Each time you return to the window it reads everything again, and **Refresh** in
+the settings menu reads it at once.
 
 ### Stage all doesn't stage a new file
 
 **Stage all** stages the changes Lore already knows about. A file changed outside Lore is listed
 once the client scans, which it does when its window gains focus. If the client kept focus while
-the file changed, press **Scan** first, then stage it.
+the file changed, choose **Scan for changes** from the settings menu first, then stage it.
 
 ## Next steps
 
