@@ -6,6 +6,7 @@ use lore::remote::command::LoreCommand;
 use lore_desktop::worker::Change;
 use lore_desktop::worker::change_command;
 use lore_desktop::worker::start_revision;
+use lore_desktop::worker::view_file;
 
 fn stage_paths(command: Option<LoreCommand>) -> Vec<String> {
     let Some(LoreCommand::FileStage(args)) = command else {
@@ -40,6 +41,34 @@ fn sync_goes_to_the_revision_given_or_to_the_tip() {
         assert_eq!(args.revision.as_str(), revision);
         assert_eq!(args.reset, 0);
     }
+}
+
+#[test]
+fn force_sync_resets_and_a_view_syncs_from_its_file() {
+    let Some(LoreCommand::RevisionSync(args)) = change_command("/work/game", Change::ForceSync)
+    else {
+        panic!("not a sync command");
+    };
+    assert_eq!(args.reset, 1);
+    assert!(args.view.is_empty());
+
+    let Some(LoreCommand::RevisionSync(args)) =
+        change_command("/work/game", Change::SetView("/Engine/\n".to_owned()))
+    else {
+        panic!("not a sync command");
+    };
+    assert_eq!(args.reset, 0);
+    // The worker writes the rules to the file the sync names, so both must find the same one.
+    let file = view_file("/work/game");
+    assert_eq!(args.view.as_str(), file.to_string_lossy());
+    assert_eq!(view_file("/work/game"), file);
+    assert_ne!(view_file("/work/other"), file);
+
+    let Some(LoreCommand::BranchPush(args)) = change_command("/work/game", Change::ForcePush)
+    else {
+        panic!("not a push command");
+    };
+    assert_eq!(args.fast_forward_merge, 0);
 }
 
 #[test]

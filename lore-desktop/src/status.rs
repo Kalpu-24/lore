@@ -153,6 +153,8 @@ pub enum StatusMessage {
     Progress(String, Option<f32>),
     /// The user the instance's remote knows this client as, or `None` when signed out.
     User(Option<User>),
+    /// The URL of the instance's remote, empty with only local data, or `None` when unread.
+    Remote(Option<String>),
     Revision(RevisionSummary),
     File(FileRow),
     /// The call finished: `Err` carries the library's error message.
@@ -253,9 +255,17 @@ pub struct StatusModel {
     pub note: Option<(String, Option<f32>)>,
     /// The signed-in user, once a call has read it.
     pub user: Option<User>,
+    /// The URL of the instance's remote, once a call has read it: empty for a repository with
+    /// only local data.
+    pub remote_url: Option<String>,
 }
 
 impl StatusModel {
+    /// The instance's repository has only local data, with no remote to sync with or push to.
+    pub fn local_only(&self) -> bool {
+        self.remote_url.as_deref() == Some("")
+    }
+
     /// Marks a call running. The last call's results stay until its status read begins, so a
     /// change that fails leaves them as they were.
     pub fn start(&mut self) {
@@ -277,6 +287,7 @@ impl StatusModel {
             }
             StatusMessage::Progress(label, fraction) => self.note = Some((label, fraction)),
             StatusMessage::User(user) => self.user = user,
+            StatusMessage::Remote(url) => self.remote_url = url,
             StatusMessage::Revision(revision) => self.revision = Some(revision),
             StatusMessage::File(file) => self.sections[file.section.index()].push(file),
             StatusMessage::Complete(Ok(())) => {

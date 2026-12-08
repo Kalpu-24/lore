@@ -38,6 +38,7 @@ use lore::lock::LoreLockFileAcquireArgs;
 use lore::lock::LoreLockFileReleaseArgs;
 use lore::remote::command::LoreCommand;
 use lore::repository::LoreRepositoryCloneArgs;
+use lore::repository::LoreRepositoryConfigGetArgs;
 use lore::repository::LoreRepositoryCreateArgs;
 use lore::repository::LoreVfsType;
 use lore::revision::LoreRevisionCommitArgs;
@@ -64,8 +65,15 @@ pub enum Change {
     /// Bring the instance to this revision of its branch, or to the branch's tip when empty,
     /// merging when local and remote have diverged.
     Sync(String),
+    /// Bring the instance to its branch's tip, discarding local modifications in the way.
+    ForceSync,
+    /// Bring the instance to its branch's tip under a view filter of these rules, which
+    /// exclude as `.gitignore` does; empty rules keep everything.
+    SetView(String),
     /// Push the current branch and its revisions to the remote.
     Push,
+    /// Push the current branch even where the remote's has moved on, replacing it.
+    ForcePush,
     /// Sign in to the instance's remote in the browser.
     LogIn,
     /// Remove every stored identity for the instance's auth service.
@@ -230,13 +238,37 @@ fn run_request(request: StatusRequest, sink: impl Fn(StatusMessage) + Send + Syn
         sink(StatusMessage::Complete(Err(message)));
         return;
     }
-    if let Some(command) = change_command(&request.instance_path, request.change)
-        && let Err(message) = run_change(change_globals, command, &sink)
-    {
+    if matches!(request.change, Change::ForceSync | Change::ForcePush) {
+        change_globals.force = 1;
+    }
+    // The sync reads the view's rules from a file, removed once it has.
+    let view = match &request.change {
+        Change::SetView(rules) => {
+            let file = view_file(&request.instance_path);
+            if let Err(err) = std::fs::write(&file, rules) {
+                sink(StatusMessage::Complete(Err(format!(
+                    "could not write the view to {}: {err}",
+                    file.display()
+                ))));
+                return;
+            }
+            Some(file)
+        }
+        _ => None,
+    };
+    let changed = match change_command(&request.instance_path, request.change) {
+        Some(command) => run_change(change_globals, command, &sink),
+        None => Ok(()),
+    };
+    if let Some(file) = view {
+        let _ = std::fs::remove_file(file);
+    }
+    if let Err(message) = changed {
         sink(StatusMessage::Complete(Err(message)));
         return;
     }
     sink(StatusMessage::User(read_user(globals.clone())));
+    sink(StatusMessage::Remote(read_remote_url(globals.clone())));
     sink(StatusMessage::Begin);
     let args = LoreRepositoryStatusArgs {
         staged: 1,
@@ -323,7 +355,17 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
             ..Default::default()
         }
         .into(),
-        Change::Push => LoreBranchPushArgs {
+        Change::ForceSync => LoreRevisionSyncArgs {
+            reset: 1,
+            ..Default::default()
+        }
+        .into(),
+        Change::SetView(_) => LoreRevisionSyncArgs {
+            view: view_file(instance_path).to_string_lossy().as_ref().into(),
+            ..Default::default()
+        }
+        .into(),
+        Change::Push | Change::ForcePush => LoreBranchPushArgs {
             branch: LoreString::from(""),
             fast_forward_merge: 0,
         }
@@ -432,6 +474,35 @@ fn run_change(globals: LoreGlobalArgs, command: LoreCommand, sink: &Sink) -> Res
 
 /// The user the instance's remote knows this client as, from the locally stored token, or
 /// `None` when no one is signed in or the call fails.
+/// Where a view's rules are written for the sync that applies them, one file per instance.
+#[lore_macro::test_pub]
+fn view_file(instance_path: &str) -> std::path::PathBuf {
+    use std::hash::Hash;
+    use std::hash::Hasher;
+    // `DefaultHasher::new` hashes alike on every call, so the writer and the sync agree.
+    let mut hasher = std::hash::DefaultHasher::new();
+    instance_path.hash(&mut hasher);
+    let hash = hasher.finish();
+    std::env::temp_dir().join(format!("lore-desktop-{}-{hash:x}.view", std::process::id()))
+}
+
+/// The URL of the instance's remote, empty for a repository with only local data, or `None` when
+/// the instance's config could not be read.
+fn read_remote_url(globals: LoreGlobalArgs) -> Option<String> {
+    let url = Arc::new(Mutex::new(None));
+    let found = Arc::clone(&url);
+    let callback: Box<dyn Fn(&LoreEvent) + Send + Sync> = Box::new(move |event| {
+        if let LoreEvent::RepositoryConfigGet(data) = event {
+            *found.lock() = Some(data.value.as_str().to_owned());
+        }
+    });
+    let args = LoreRepositoryConfigGetArgs {
+        key: LoreString::from("remote_url"),
+    };
+    run_command(globals, args.into(), Some(callback));
+    url.lock().take()
+}
+
 fn read_user(globals: LoreGlobalArgs) -> Option<User> {
     let user = Arc::new(Mutex::new(None));
     let found = Arc::clone(&user);

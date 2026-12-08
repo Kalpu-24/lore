@@ -134,8 +134,18 @@ million-row lists, and one native binary. In build order, foundations first:
       first when any still holds markers; Unresolve returns selected resolved files from Staged.
       Checked by hand against a local `loreserver`: a text and a binary conflict, a side taken
       and saved, resolve, unresolve, and take incoming.
-- [ ] Server: Sync and Push off for a local-only repository, force sync and force push behind a
-      confirmation, edit the repository view, and a signed-out banner with Sign in.
+- [x] Server: Sync and Push off for a local-only repository, force sync and force push behind a
+      confirmation, edit the repository view, and a signed-out banner with Sign in. Each status
+      read also reads the instance's `remote_url`; empty means local only, which turns off Push,
+      Force push, Sign in and Merge (the library merges only with a remote). Sync stays on
+      there, as it is how the tree returns to the tip after syncing to an older revision. Force
+      sync resets local modifications and force push sets the remote's tip, both with the
+      library's `force`. Edit view shows `.lore/view` and applies the rules with
+      `sync --view`, through a temporary file. The banner shows when the remote refuses and no
+      user is signed in. Checked by hand against a local `loreserver`: a force push over a
+      diverged branch, a view that drops a folder and its clearing, a force sync over an edit,
+      and a local-only repository. Not checked: the banner, as the local server runs without
+      auth.
 - [ ] Watch the working tree and scan on its own after a save; Add to ignore from the tree.
 - [ ] Branch graph.
 - [ ] Installers per platform, and updates.

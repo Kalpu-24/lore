@@ -164,6 +164,21 @@ fn the_user_outlives_the_status_read_it_preceded() {
 }
 
 #[test]
+fn only_an_empty_remote_url_is_local_only() {
+    let mut model = StatusModel::default();
+    // Unread, the remote is not taken to be missing.
+    assert!(!model.local_only());
+    model.apply(StatusMessage::Remote(Some(String::new())));
+    assert!(model.local_only());
+    model.apply(StatusMessage::Remote(Some(
+        "lore://127.0.0.1:41337".to_owned(),
+    )));
+    assert!(!model.local_only());
+    model.apply(StatusMessage::Remote(None));
+    assert!(!model.local_only());
+}
+
+#[test]
 fn begin_replaces_the_last_status_and_its_selection() {
     let mut model = finished(&[("a", Section::Unstaged)]);
     model.toggle(Section::Unstaged, 0);

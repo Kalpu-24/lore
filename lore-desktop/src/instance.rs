@@ -52,6 +52,7 @@ use crate::notify::Live;
 use crate::notify::LiveModel;
 use crate::notify::NotifyMessage;
 use crate::status::Progress;
+use crate::status::RemoteState;
 use crate::status::Section;
 use crate::status::StatusMessage;
 use crate::status::StatusModel;
@@ -68,6 +69,9 @@ const ROW_HEIGHT: f32 = 18.0;
 
 /// The most characters a commit summary takes, so it fits one line of a revision list.
 const SUMMARY_LIMIT: usize = 72;
+
+/// Why what needs a remote is off for a repository with only local data.
+const NO_REMOTE: &str = "This repository has only local data: there is no remote";
 
 /// The colour of added lines and files.
 const ADDED: egui::Color32 = egui::Color32::from_rgb(0x3f, 0xa3, 0x4d);
@@ -137,6 +141,8 @@ pub struct Instance {
     conflict: Option<ConflictEditor>,
     /// The files the resolve waiting for confirmation covers that still hold conflict markers.
     still_marked: Vec<String>,
+    /// The view filter's rules being edited, while the view dialog is open.
+    view_rules: Option<String>,
 }
 
 impl Drop for Instance {
@@ -194,6 +200,7 @@ impl Instance {
             markdown_source: false,
             conflict: None,
             still_marked: Vec::new(),
+            view_rules: None,
             instance_path,
         }
     }
@@ -695,6 +702,7 @@ impl Instance {
             if let Some(name) = self.branch_switcher(ui, idle) {
                 change = Some(Change::Switch(name));
             }
+            let local_only = self.status.local_only();
             if ui
                 .add_enabled(idle, egui::Button::new("Sync"))
                 .on_hover_text("Bring the working tree to the branch tip, merging if it diverged")
@@ -703,14 +711,45 @@ impl Instance {
                 change = Some(Change::Sync(String::new()));
             }
             if ui
-                .add_enabled(idle, egui::Button::new("Push"))
+                .add_enabled(idle && !local_only, egui::Button::new("Push"))
                 .on_hover_text("Push the branch's revisions to the remote")
+                .on_disabled_hover_text(NO_REMOTE)
                 .clicked()
             {
                 change = Some(Change::Push);
             }
+            ui.add_enabled_ui(idle, |ui| {
+                ui.menu_button("More", |ui| {
+                    if ui
+                        .button("Force sync…")
+                        .on_hover_text("Sync, discarding local modifications in the way")
+                        .clicked()
+                    {
+                        self.pending_confirm = Some(Change::ForceSync);
+                    }
+                    if ui
+                        .add_enabled(!local_only, egui::Button::new("Force push…"))
+                        .on_hover_text("Push, replacing the remote's branch where it moved on")
+                        .on_disabled_hover_text(NO_REMOTE)
+                        .clicked()
+                    {
+                        self.pending_confirm = Some(Change::ForcePush);
+                    }
+                    if ui
+                        .button("Edit view…")
+                        .on_hover_text("Choose which paths the working tree holds")
+                        .clicked()
+                    {
+                        let view =
+                            std::path::Path::new(self.instance_path.trim()).join(".lore/view");
+                        self.view_rules = Some(std::fs::read_to_string(view).unwrap_or_default());
+                    }
+                });
+            });
             ui.separator();
-            if let Some(user) = &self.status.user {
+            if local_only {
+                ui.weak("Local only").on_hover_text(NO_REMOTE);
+            } else if let Some(user) = &self.status.user {
                 ui.label(format!("Signed in as {}", user.name));
                 if ui.add_enabled(idle, egui::Button::new("Log out")).clicked() {
                     change = Some(Change::LogOut);
@@ -1113,6 +1152,23 @@ impl Instance {
                 ),
                 "Sync",
             ),
+            Some(Change::ForceSync) => (
+                "Force sync?",
+                "Bring the working tree to the branch's latest revision, discarding local \
+                 modifications that are in the way? This cannot be undone."
+                    .to_owned(),
+                "Force sync",
+            ),
+            Some(Change::ForcePush) => (
+                "Force push?",
+                format!(
+                    "Push {} even where the remote's branch has moved on? The remote's branch is \
+                     set to your latest revision, and revisions others pushed since are no \
+                     longer on it.",
+                    self.current_branch()
+                ),
+                "Force push",
+            ),
             Some(Change::Resolve(paths)) => (
                 "Mark resolved?",
                 format!(
@@ -1184,6 +1240,29 @@ impl Instance {
             self.toolbar(ui);
             ui.add_space(4.0);
         });
+        let refused = self
+            .status
+            .revision
+            .as_ref()
+            .is_some_and(|revision| revision.remote == RemoteState::Unauthorized);
+        if refused && self.status.user.is_none() && !self.status.local_only() {
+            let mut sign_in = false;
+            egui::Panel::top("signed_out").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "You're signed out: the remote turns away sync, push and locks until you \
+                         sign in.",
+                    );
+                    sign_in = ui
+                        .add_enabled(!self.status.is_running(), egui::Button::new("Sign in"))
+                        .clicked();
+                });
+            });
+            if sign_in {
+                self.run(ui.ctx(), false, Change::LogIn);
+            }
+        }
         // The Files view shows its diff in its preview.
         if self.view != View::Files && matches!(&self.diff, Some((view, _)) if *view == self.view) {
             egui::Panel::right("diff")
@@ -1239,6 +1318,57 @@ impl Instance {
         }
         let ctx = ui.ctx().clone();
         self.confirm(&ctx);
+        self.view_dialog(&ctx);
+    }
+
+    /// The view filter's rules, edited in a dialog and applied by a sync.
+    fn view_dialog(&mut self, ctx: &egui::Context) {
+        let Some(rules) = &mut self.view_rules else {
+            return;
+        };
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("view")).show(ctx, |ui| {
+            ui.heading("Edit view");
+            ui.label(
+                "One rule per line, as in .gitignore: a path a rule matches is left out of the \
+                 working tree, and a rule starting with ! brings it back. No rules keeps \
+                 everything.",
+            );
+            ui.weak(
+                "Applying syncs to the branch's latest revision. It refuses while files are \
+                 staged, or where it would delete a file you modified.",
+            );
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(rules)
+                            .code_editor()
+                            .desired_rows(12)
+                            .desired_width(480.0),
+                    );
+                });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.status.is_running(), egui::Button::new("Apply"))
+                    .clicked()
+                {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        if let Some(apply) = answer
+            && let Some(rules) = self.view_rules.take()
+            && apply
+        {
+            self.run(ctx, false, Change::SetView(rules));
+        }
     }
 
     /// The branch's revisions, newest first; a click selects one to show its changes.
@@ -1512,15 +1642,20 @@ impl Instance {
             if let (true, Some(name)) = (switch.clicked(), &name) {
                 change = Some(Change::Switch(name.clone()));
             }
+            let local_only = self.status.local_only();
             let merge = ui
                 .add_enabled(
-                    idle && name.is_some(),
+                    idle && name.is_some() && !local_only,
                     egui::Button::new("Merge into current"),
                 )
                 .on_hover_text(
                     "Check what merging the selected branch into the current one does, then merge",
                 )
-                .on_disabled_hover_text("Select a branch other than the current one");
+                .on_disabled_hover_text(if local_only {
+                    NO_REMOTE
+                } else {
+                    "Select a branch other than the current one"
+                });
             if let (true, Some(name)) = (merge.clicked(), name) {
                 merge_from = Some(name);
             }
