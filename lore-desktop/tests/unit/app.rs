@@ -9,6 +9,7 @@ use lore_base::test_util::TempDir;
 use lore_desktop::app::LoreDesktop;
 use lore_desktop::files::read_preview;
 use lore_desktop::instance::View;
+use lore_desktop::instance::commit_message;
 use lore_desktop::library::Library;
 use lore_desktop::status::FileRow;
 use lore_desktop::status::Section;
@@ -158,5 +159,14 @@ fn status_draws_only_the_rows_in_view() {
     assert!(
         large_shapes <= small_shapes + 16,
         "{large_shapes} shapes for 1M rows against {small_shapes} for 100"
+    );
+}
+
+#[test]
+fn a_commit_message_parts_summary_and_description_with_a_blank_line() {
+    assert_eq!(commit_message("  Fix the door  ", " \n "), "Fix the door");
+    assert_eq!(
+        commit_message("Fix the door", "\nIt opened inwards.\n\nNow outwards.\n"),
+        "Fix the door\n\nIt opened inwards.\n\nNow outwards."
     );
 }

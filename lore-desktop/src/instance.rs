@@ -28,6 +28,7 @@ use crate::files::FileTree;
 use crate::files::Mark;
 use crate::files::PREVIEW_CAP;
 use crate::files::Preview;
+use crate::files::Staged;
 use crate::files::TextPreview;
 use crate::files::read_preview;
 use crate::history::HistoryMessage;
@@ -55,6 +56,9 @@ use crate::worker::spawn_status;
 
 const ROW_HEIGHT: f32 = 18.0;
 
+/// The most characters a commit summary takes, so it fits one line of a revision list.
+const SUMMARY_LIMIT: usize = 72;
+
 /// The colour of added lines and files.
 const ADDED: egui::Color32 = egui::Color32::from_rgb(0x3f, 0xa3, 0x4d);
 
@@ -65,7 +69,10 @@ pub struct Instance {
     status: StatusModel,
     /// Messages of the running call, sent from the library's threads.
     messages: Option<mpsc::Receiver<StatusMessage>>,
-    commit_message: String,
+    /// The commit message's first line.
+    commit_summary: String,
+    /// The commit message's body, after a blank line.
+    commit_description: String,
     /// The running call commits: its message is cleared once the commit succeeds.
     committing: bool,
     /// The running call moves the branch or changes which one is current, so the history and
@@ -132,7 +139,8 @@ impl Instance {
         Self {
             status: StatusModel::default(),
             messages: None,
-            commit_message: String::new(),
+            commit_summary: String::new(),
+            commit_description: String::new(),
             committing: false,
             moves_branch: false,
             changes_locks: false,
@@ -493,7 +501,8 @@ impl Instance {
                 moved = self.moves_branch;
                 locked = self.changes_locks;
                 if self.committing {
-                    self.commit_message.clear();
+                    self.commit_summary.clear();
+                    self.commit_description.clear();
                 }
             }
             read |= message == StatusMessage::Complete(Ok(()));
@@ -766,10 +775,22 @@ impl Instance {
                     return Some(Change::Stage(all_or_selected()));
                 }
                 let revert = ui
-                    .add_enabled(idle && !selected.is_empty(), egui::Button::new("Revert…"))
-                    .on_hover_text("Discard the selected files' changes");
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(format!("Revert {}…", scope(&selected))),
+                    )
+                    .on_hover_text("Discard these files' changes");
                 if revert.clicked() {
-                    self.pending_confirm = Some(Change::Revert(selected.clone()));
+                    let paths = if selected.is_empty() {
+                        self.status
+                            .files(Section::Unstaged)
+                            .iter()
+                            .map(|file| file.path.clone())
+                            .collect()
+                    } else {
+                        selected.clone()
+                    };
+                    self.pending_confirm = Some(Change::Revert(paths));
                 }
             }
             Section::Staged => {
@@ -845,8 +866,10 @@ impl Instance {
         // Each section gets an even share of the height, and its table draws only the rows in
         // view, so a status of any size costs the same to draw.
         let share = ui.available_height() / sections.len() as f32;
+        let idle = !self.status.is_running();
         let mut change = None;
         let mut clicked = None;
+        let mut checked = None;
         for section in sections {
             ui.push_id(section.title(), |ui| {
                 ui.horizontal(|ui| {
@@ -860,10 +883,12 @@ impl Instance {
                     .striped(true)
                     .sense(egui::Sense::click())
                     .max_scroll_height(share - 3.0 * ROW_HEIGHT)
+                    .column(Column::exact(24.0))
                     .column(Column::exact(80.0))
                     .column(Column::remainder())
                     .column(Column::exact(90.0))
                     .header(ROW_HEIGHT, |mut header| {
+                        header.col(|_| {});
                         header.col(|ui| {
                             ui.weak("Change");
                         });
@@ -879,6 +904,19 @@ impl Instance {
                             let index = row.index();
                             let file = &files[index];
                             row.set_selected(status.is_selected(section, index));
+                            row.col(|ui| {
+                                // A conflict leaves Unmerged by being resolved, not unstaged.
+                                let mut staged = section != Section::Unstaged;
+                                let check = ui
+                                    .add_enabled(
+                                        idle && section != Section::Unmerged,
+                                        egui::Checkbox::without_text(&mut staged),
+                                    )
+                                    .on_hover_text(if staged { "Unstage" } else { "Stage" });
+                                if check.changed() {
+                                    checked = Some((staged, file.path.clone()));
+                                }
+                            });
                             row.col(|ui| {
                                 ui.label(action_label(file.action));
                             });
@@ -900,28 +938,53 @@ impl Instance {
                     });
             });
         }
-        if let Some((section, index)) = clicked {
-            self.status.toggle(section, index);
+        match checked {
+            Some((true, path)) => change = Some(Change::Stage(vec![path])),
+            Some((false, path)) => change = Some(Change::Unstage(vec![path])),
+            None => {
+                if let Some((section, index)) = clicked {
+                    self.status.toggle(section, index);
+                }
+            }
         }
         if let Some(change) = change {
             self.run(ui.ctx(), false, change);
         }
     }
 
+    /// The commit's summary and description, and the button that commits the staged files to the
+    /// current branch.
     fn commit_box(&mut self, ui: &mut egui::Ui) {
-        ui.label("Commit message");
+        ui.horizontal(|ui| {
+            ui.label("Summary");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.commit_summary)
+                    .char_limit(SUMMARY_LIMIT)
+                    .hint_text("What the change does")
+                    .desired_width(ui.available_width() - 60.0),
+            );
+            ui.weak(format!(
+                "{}/{SUMMARY_LIMIT}",
+                self.commit_summary.chars().count()
+            ));
+        });
         ui.add(
-            egui::TextEdit::multiline(&mut self.commit_message)
+            egui::TextEdit::multiline(&mut self.commit_description)
+                .hint_text("Description (optional)")
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
         );
         let staged = !self.status.files(Section::Staged).is_empty();
-        let ready = staged && !self.commit_message.trim().is_empty() && !self.status.is_running();
+        let ready = staged && !self.commit_summary.trim().is_empty() && !self.status.is_running();
+        let label = match &self.status.revision {
+            Some(revision) => format!("Commit to {}", revision.branch),
+            None => "Commit".to_owned(),
+        };
         let commit = ui
-            .add_enabled(ready, egui::Button::new("Commit"))
-            .on_disabled_hover_text("Stage files and write a message to commit");
+            .add_enabled(ready, egui::Button::new(label))
+            .on_disabled_hover_text("Stage files and write a summary to commit");
         if commit.clicked() {
-            let message = self.commit_message.trim().to_owned();
+            let message = commit_message(&self.commit_summary, &self.commit_description);
             self.run(ui.ctx(), false, Change::Commit(message));
         }
     }
@@ -932,7 +995,8 @@ impl Instance {
             Some(Change::Revert(paths)) => (
                 "Revert changes?",
                 format!(
-                    "Discard the changes to {} file(s)? This cannot be undone.",
+                    "Discard the changes to {} file(s)? This cannot be undone. New files stay \
+                     on disk.",
                     paths.len()
                 ),
                 "Revert",
@@ -1509,16 +1573,40 @@ impl Instance {
         }
         ui.separator();
         let mut clicked = None;
+        let mut checked = None;
+        let idle = !self.status.is_running();
         let tree = &self.tree;
         let warn = ui.visuals().warn_fg_color;
         TableBuilder::new(ui)
             .striped(true)
             .sense(egui::Sense::click())
+            .column(Column::exact(24.0))
             .column(Column::remainder().clip(true))
             .body(|body| {
                 body.rows(ROW_HEIGHT, tree.rows.len(), |mut row| {
                     let entry = &tree.rows[row.index()];
                     row.set_selected(tree.selected.as_deref() == Some(entry.path.as_str()));
+                    row.col(|ui| {
+                        let Some(staged) = tree.staged(&entry.path) else {
+                            return;
+                        };
+                        let conflict = entry.mark.is_some_and(|mark| mark.conflict);
+                        let mut all = staged == Staged::All;
+                        let check = ui
+                            .add_enabled(
+                                idle && !conflict,
+                                egui::Checkbox::without_text(&mut all)
+                                    .indeterminate(staged == Staged::Partly),
+                            )
+                            .on_hover_text(if staged == Staged::All {
+                                "Unstage"
+                            } else {
+                                "Stage"
+                            });
+                        if check.changed() {
+                            checked = Some((entry.path.clone(), staged));
+                        }
+                    });
                     row.col(|ui| {
                         ui.add_space(entry.depth as f32 * 14.0);
                         if entry.folder {
@@ -1543,6 +1631,14 @@ impl Instance {
                     }
                 });
             });
+        if let Some((path, staged)) = checked {
+            let change = match staged {
+                Staged::All => Change::Unstage(self.tree.changed_under(&path, true)),
+                Staged::No | Staged::Partly => Change::Stage(self.tree.changed_under(&path, false)),
+            };
+            self.run(ui.ctx(), false, change);
+            return;
+        }
         match clicked {
             Some((path, true, _)) => self.tree.toggle(&path),
             Some((path, false, mark)) => {
@@ -1701,6 +1797,16 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
         } else {
             ui.label(line);
         }
+    }
+}
+
+/// A commit message from its summary and description: the summary alone, or the two parted by a
+/// blank line.
+#[lore_macro::test_pub]
+fn commit_message(summary: &str, description: &str) -> String {
+    match (summary.trim(), description.trim()) {
+        (summary, "") => summary.to_owned(),
+        (summary, description) => format!("{summary}\n\n{description}"),
     }
 }
 

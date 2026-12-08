@@ -30,8 +30,9 @@ refresh on its own when someone else pushes.
    ```
 
    In the client, press **Scan**. `hello.txt` appears under **Not staged**. Press **Stage all**, and
-   it moves to **Staged**. Type a message in **Commit message**, such as `Add hello`, and press
-   **Commit**. The remote line now reads **Ahead of remote**.
+   it moves to **Staged**; ticking or clearing a file's checkbox stages or unstages that file
+   alone. Type a **Summary**, such as `Add hello`, and press **Commit to main**. The remote line
+   now reads **Ahead of remote**.
 
 3. **Push.** Press **Push**. A progress bar shows the upload, and the remote line reads
    **In sync with remote**.
@@ -44,7 +45,7 @@ refresh on its own when someone else pushes.
 
    Press **Scan**, click the `hello.txt` row to select it, and press **Diff**. A panel opens on the
    right with the working tree against the current revision: the added line is green on the right.
-   Press **Stage 1 selected**, then commit with the message `Say hello again`.
+   Press **Stage 1 selected**, then commit with the summary `Say hello again`.
 
    Press **History**. Both revisions are listed, newest first. Click the newest, then click
    `hello.txt` under **Files changed** to see what that revision changed against its parent.

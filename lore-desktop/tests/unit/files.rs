@@ -5,6 +5,7 @@ use lore_base::test_util::TempDir;
 use lore_desktop::files::FileTree;
 use lore_desktop::files::PREVIEW_CAP;
 use lore_desktop::files::Preview;
+use lore_desktop::files::Staged;
 use lore_desktop::files::TextPreview;
 use lore_desktop::files::read_preview;
 use lore_desktop::status::FileRow;
@@ -232,4 +233,69 @@ fn a_long_text_file_is_cut_at_the_cap_on_a_character_boundary() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// A tree marked with `changes` alone, read from no disk.
+fn tree_of(changes: &[FileRow]) -> FileTree {
+    let mut tree = FileTree::default();
+    tree.set_modified_only(true);
+    tree.set_changes(changes);
+    tree
+}
+
+fn sorted(mut paths: Vec<String>) -> Vec<String> {
+    paths.sort();
+    paths
+}
+
+#[test]
+fn a_folder_is_staged_when_everything_it_holds_is() {
+    let tree = tree_of(&[
+        change("a/one.txt", LoreFileAction::Keep, Section::Staged),
+        change("a/b/two.txt", LoreFileAction::Add, Section::Staged),
+        change("a/b/three.txt", LoreFileAction::Keep, Section::Unstaged),
+        change("c/four.txt", LoreFileAction::Delete, Section::Unstaged),
+        // Staged, then changed again: the change since is not staged.
+        change("d/five.txt", LoreFileAction::Keep, Section::Staged),
+        change("d/five.txt", LoreFileAction::Keep, Section::Unstaged),
+    ]);
+    assert_eq!(tree.staged("a/one.txt"), Some(Staged::All));
+    assert_eq!(tree.staged("a/b/three.txt"), Some(Staged::No));
+    assert_eq!(tree.staged("a/b"), Some(Staged::Partly));
+    assert_eq!(tree.staged("a"), Some(Staged::Partly));
+    assert_eq!(tree.staged("c"), Some(Staged::No));
+    assert_eq!(tree.staged("d"), Some(Staged::No));
+    assert_eq!(tree.staged("e"), None);
+}
+
+#[test]
+fn a_folder_deleted_whole_counts_with_what_it_held() {
+    let mut deleted = folder_change("gone", LoreFileAction::Delete);
+    deleted.section = Section::Staged;
+    let tree = tree_of(&[
+        deleted,
+        change("gone/x.txt", LoreFileAction::Delete, Section::Unstaged),
+    ]);
+    assert_eq!(tree.staged("gone"), Some(Staged::Partly));
+    assert_eq!(tree.changed_under("gone", false), ["gone/x.txt"]);
+    assert_eq!(tree.changed_under("gone", true), ["gone"]);
+}
+
+#[test]
+fn a_checkbox_takes_the_changes_under_its_path_alone() {
+    let tree = tree_of(&[
+        change("a/one.txt", LoreFileAction::Keep, Section::Unstaged),
+        change("a/b/two.txt", LoreFileAction::Add, Section::Unstaged),
+        change("a/staged.txt", LoreFileAction::Keep, Section::Staged),
+        change("a/conflict.txt", LoreFileAction::Keep, Section::Unmerged),
+        // Shares the folder's name as a prefix, but isn't under it.
+        change("ab/three.txt", LoreFileAction::Keep, Section::Unstaged),
+    ]);
+    assert_eq!(
+        sorted(tree.changed_under("a", false)),
+        ["a/b/two.txt", "a/one.txt"]
+    );
+    assert_eq!(tree.changed_under("a", true), ["a/staged.txt"]);
+    assert_eq!(tree.changed_under("a/one.txt", false), ["a/one.txt"]);
+    assert_eq!(tree.staged("a/conflict.txt"), Some(Staged::All));
 }

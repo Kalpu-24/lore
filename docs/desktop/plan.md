@@ -97,8 +97,15 @@ million-row lists, and one native binary. In build order, foundations first:
       lists, quotes and code blocks, without inline emphasis, links or tables. Checked by hand
       against a local `loreserver`: modified, deleted, added and whole-folder changes marked, and
       text, Markdown, PNG and binary previews read.
-- [ ] Commit view: checkboxes per file and folder, Stage all / Unstage all / Revert all, a Summary
-      (up to 72 characters) and a Description, and a button naming the branch.
+- [x] Commit view: checkboxes per file and folder, Stage all / Unstage all / Revert all, a Summary
+      (up to 72 characters) and a Description, and a button naming the branch. Each file in
+      Changes has a checkbox that stages or unstages it; in Files, a changed file or a folder
+      holding changes has one, mixed when part of what it holds is staged, and stages or unstages
+      everything changed under it. Conflicts are left out until resolved. The message is the
+      summary, then a blank line and the description. Revert all asks first, and leaves new files
+      on disk, as `lore file reset` does. Checked by hand on a local-only repository: folder
+      checkboxes over modified, added and deleted files and a deleted folder, a two-part commit
+      message read back from the history, and Revert all.
 - [ ] Revisions: another branch's history through a branch selector, descriptions expanded in
       place, "You" for your own revisions, and sync to a chosen revision.
 - [ ] Branches: a parent branch and name rules on create, a branch switcher in the toolbar that

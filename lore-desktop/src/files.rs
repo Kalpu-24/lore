@@ -31,6 +31,16 @@ pub struct Mark {
     pub action: LoreFileAction,
     /// The file is in a merge conflict not yet resolved.
     pub conflict: bool,
+    /// The change is staged, with no change since.
+    pub staged: bool,
+}
+
+/// How much of what changed at or under a path is staged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Staged {
+    No,
+    Partly,
+    All,
 }
 
 /// A file or folder in a folder. Folders order before files, then by name.
@@ -70,6 +80,8 @@ pub struct FileTree {
     /// them. These include files deleted from disk.
     changed: HashMap<String, BTreeSet<Entry>>,
     marks: HashMap<String, Mark>,
+    /// For each folder holding changes, how many of them are staged and how many there are.
+    staged_under: HashMap<String, (usize, usize)>,
     expanded: BTreeSet<String>,
     /// Only changed files, and the folders that hold them, are shown.
     pub modified_only: bool,
@@ -95,19 +107,70 @@ impl FileTree {
         self.marks.clear();
         self.changed.clear();
         self.on_disk.clear();
+        self.staged_under.clear();
         for file in files {
             let mark = Mark {
                 action: file.action,
                 conflict: file.section == Section::Unmerged,
+                staged: file.section != Section::Unstaged,
             };
-            // A file listed in two sections keeps the mark of its unresolved conflict.
+            // A file listed in two sections keeps the mark of its unresolved conflict, and is
+            // staged only if its changes since are too.
             self.marks
                 .entry(file.path.clone())
-                .and_modify(|known| known.conflict |= mark.conflict)
+                .and_modify(|known| {
+                    known.conflict |= mark.conflict;
+                    known.staged &= mark.staged;
+                })
                 .or_insert(mark);
             add_change(&mut self.changed, &file.path, file.folder);
         }
+        for (path, mark) in &self.marks {
+            let mut rest = path.as_str();
+            while let Some((folder, _)) = rest.rsplit_once('/') {
+                let staged = usize::from(mark.staged);
+                if let Some(count) = self.staged_under.get_mut(folder) {
+                    count.0 += staged;
+                    count.1 += 1;
+                } else {
+                    self.staged_under.insert(folder.to_owned(), (staged, 1));
+                }
+                rest = folder;
+            }
+        }
         self.rebuild();
+    }
+
+    /// How much of what changed at or under `path` is staged, or `None` if nothing did.
+    pub fn staged(&self, path: &str) -> Option<Staged> {
+        let (mut staged, mut changed) = self.staged_under.get(path).copied().unwrap_or_default();
+        if let Some(mark) = self.marks.get(path) {
+            staged += usize::from(mark.staged);
+            changed += 1;
+        }
+        match (staged, changed) {
+            (_, 0) => None,
+            (0, _) => Some(Staged::No),
+            (staged, changed) if staged == changed => Some(Staged::All),
+            _ => Some(Staged::Partly),
+        }
+    }
+
+    /// The changed paths at or under `path` that are staged, or that are not, leaving out
+    /// unresolved conflicts.
+    // ponytail: scans every change; index by folder if clicks on huge statuses lag.
+    pub fn changed_under(&self, path: &str, staged: bool) -> Vec<String> {
+        self.marks
+            .iter()
+            .filter(|(changed, mark)| {
+                mark.staged == staged
+                    && !mark.conflict
+                    && changed
+                        .strip_prefix(path)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+            .map(|(changed, _)| changed.clone())
+            .collect()
     }
 
     /// Opens the folder at `path`, or closes it if it was open.
@@ -190,12 +253,11 @@ fn add_change(changed: &mut HashMap<String, BTreeSet<Entry>>, path: &str, folder
             is_file,
             name: name.to_owned(),
         };
-        let added = match changed.get_mut(folder) {
-            Some(entries) => entries.insert(entry),
-            None => {
-                changed.insert(folder.to_owned(), BTreeSet::from([entry]));
-                true
-            }
+        let added = if let Some(entries) = changed.get_mut(folder) {
+            entries.insert(entry)
+        } else {
+            changed.insert(folder.to_owned(), BTreeSet::from([entry]));
+            true
         };
         if !added || folder.is_empty() {
             return;
@@ -290,8 +352,7 @@ pub fn read_preview(path: &Path) -> Preview {
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
+        .map_or_else(String::new, str::to_ascii_lowercase);
     let binary = || Preview::Binary {
         kind: match extension.as_str() {
             "" => "Binary file".to_owned(),
