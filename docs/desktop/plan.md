@@ -163,8 +163,21 @@ million-row lists, and one native binary. In build order, foundations first:
       `loreserver`: a feature branch of two revisions merged into main lays out in a second lane
       that joins at the base. Seen there, not fixed: the merge revision's message reads empty
       in the client's history, while the CLI shows it.
-- [ ] Installers per platform, and updates.
-- [ ] Extensions: decide what plays the part of Epic's plugins in a native client.
+- [ ] Installers per platform, and updates. Waiting on the owner's choices, as each one
+      publishes something or needs credentials: where releases are hosted (the fork's GitHub
+      Releases, or elsewhere), whether builds are signed (an Authenticode certificate on Windows,
+      a Developer ID and notarization on macOS), and an update feed the client checks. With no CI
+      in the fork, a release is built by hand on each platform. The likely route is
+      `cargo-packager` metadata in `lore-desktop/Cargo.toml`, giving an NSIS installer on Windows,
+      a `.app` in a `.dmg` on macOS, and an AppImage and `.deb` on Linux, plus an update check
+      against the release host's latest version that links to the download rather than replacing
+      the binary in place.
+- [x] Extensions: decide what plays the part of Epic's plugins in a native client. Decided: no
+      plugin runtime. Epic's plugins are JavaScript loaded into Electron; a native binary would
+      need a scripting engine or a dynamic-library interface to match, and either is a large
+      surface to keep stable and secure. The extension point instead is custom actions: commands
+      the user configures, run on the selected files or revision with their paths passed as
+      arguments, shown in the context menus. Built when a user asks for one.
 
 ## Each change
 
