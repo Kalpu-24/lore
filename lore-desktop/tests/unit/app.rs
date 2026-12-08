@@ -5,7 +5,10 @@ use std::time::Instant;
 
 use eframe::egui;
 use lore::interface::LoreFileAction;
+use lore_base::test_util::TempDir;
 use lore_desktop::app::LoreDesktop;
+use lore_desktop::files::read_preview;
+use lore_desktop::instance::View;
 use lore_desktop::library::Library;
 use lore_desktop::status::FileRow;
 use lore_desktop::status::Section;
@@ -28,6 +31,7 @@ fn window_with(rows: usize) -> LoreDesktop {
             action: LoreFileAction::Keep,
             size: 1 << 20,
             section: Section::Unstaged,
+            folder: false,
         }));
     }
     status.apply(StatusMessage::Complete(Ok(())));
@@ -115,6 +119,31 @@ fn an_empty_tab_draws_the_home_page_with_the_library() {
     // Drawing the page neither opens a repository nor forgets one.
     assert!(app.open_paths().is_empty());
     assert_eq!(app.library.recent, ["/w/game"]);
+}
+
+#[test]
+fn the_files_view_draws_its_tree_and_a_markdown_preview() {
+    let dir = TempDir::new("desktop-files-view-");
+    let readme = dir.child("README.md");
+    std::fs::write(
+        &readme,
+        "# Title\n\n- item\n```\ncode\n```\n> quote\ntext\n",
+    )
+    .unwrap();
+    let root = dir.path().to_str().unwrap().to_owned();
+    let mut app = LoreDesktop::new(vec![root.clone()], None);
+    let tab = &mut app.tabs[0];
+    tab.view = View::Files;
+    tab.tree.open(&root);
+    tab.tree.set_changes(&[]);
+    tab.tree.selected = Some("README.md".to_owned());
+    tab.preview = Some(read_preview(&readme));
+    for source in [false, true] {
+        app.tabs[0].markdown_source = source;
+        let (shapes, _) = draw(&mut app, 1);
+        assert!(shapes > 0);
+    }
+    assert_eq!(app.tabs[0].tree.rows.len(), 1);
 }
 
 #[test]

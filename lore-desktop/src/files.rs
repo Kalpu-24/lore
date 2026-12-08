@@ -1,0 +1,337 @@
+// SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-License-Identifier: MIT
+//! The file browser's model: the working tree as folders and files, marked with the changes the
+//! last status call reported, and a preview of one file.
+
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use lore::interface::LoreFileAction;
+
+use crate::library::METADATA_FOLDERS;
+use crate::status::FileRow;
+use crate::status::Section;
+
+/// The most of a text file a preview reads.
+pub const PREVIEW_CAP: usize = 1 << 20;
+
+/// The largest image a preview decodes.
+pub const IMAGE_CAP: u64 = 64 << 20;
+
+/// The extensions of the images a preview decodes.
+const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "bmp", "webp"];
+
+/// A file's change, as the status reported it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark {
+    pub action: LoreFileAction,
+    /// The file is in a merge conflict not yet resolved.
+    pub conflict: bool,
+}
+
+/// A file or folder in a folder. Folders order before files, then by name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Entry {
+    is_file: bool,
+    name: String,
+}
+
+/// One row of the tree as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeRow {
+    /// The path from the working tree's root, with `/` between names.
+    pub path: String,
+    pub depth: usize,
+    pub folder: bool,
+    pub expanded: bool,
+    pub mark: Option<Mark>,
+    /// A folder that holds a changed file, at any depth.
+    pub holds_changes: bool,
+}
+
+impl TreeRow {
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+}
+
+/// The working tree as a tree. A folder's entries are read from disk when it is first shown, so
+/// the cost follows the folders expanded, not the size of the working tree.
+#[derive(Debug, Default)]
+pub struct FileTree {
+    root: PathBuf,
+    /// The entries read from disk of each folder shown, by the folder's path; `""` is the root.
+    on_disk: HashMap<String, BTreeSet<Entry>>,
+    /// The entries the changed files put in each folder: their own, and the folders that hold
+    /// them. These include files deleted from disk.
+    changed: HashMap<String, BTreeSet<Entry>>,
+    marks: HashMap<String, Mark>,
+    expanded: BTreeSet<String>,
+    /// Only changed files, and the folders that hold them, are shown.
+    pub modified_only: bool,
+    /// The rows shown, in order.
+    pub rows: Vec<TreeRow>,
+    pub selected: Option<String>,
+}
+
+impl FileTree {
+    /// Shows the working tree at `root`, forgetting what was shown of another one.
+    pub fn open(&mut self, root: &str) {
+        if self.root != Path::new(root) {
+            *self = Self {
+                root: root.into(),
+                modified_only: self.modified_only,
+                ..Self::default()
+            };
+        }
+    }
+
+    /// Marks the changed `files`, and reads the folders shown from disk again.
+    pub fn set_changes<'a>(&mut self, files: impl IntoIterator<Item = &'a FileRow>) {
+        self.marks.clear();
+        self.changed.clear();
+        self.on_disk.clear();
+        for file in files {
+            let mark = Mark {
+                action: file.action,
+                conflict: file.section == Section::Unmerged,
+            };
+            // A file listed in two sections keeps the mark of its unresolved conflict.
+            self.marks
+                .entry(file.path.clone())
+                .and_modify(|known| known.conflict |= mark.conflict)
+                .or_insert(mark);
+            add_change(&mut self.changed, &file.path, file.folder);
+        }
+        self.rebuild();
+    }
+
+    /// Opens the folder at `path`, or closes it if it was open.
+    pub fn toggle(&mut self, path: &str) {
+        if !self.expanded.remove(path) {
+            self.expanded.insert(path.to_owned());
+        }
+        self.rebuild();
+    }
+
+    pub fn set_modified_only(&mut self, modified_only: bool) {
+        self.modified_only = modified_only;
+        self.rebuild();
+    }
+
+    pub fn mark(&self, path: &str) -> Option<Mark> {
+        self.marks.get(path).copied()
+    }
+
+    /// The file at `path` from the root, on disk.
+    pub fn disk_path(&self, path: &str) -> PathBuf {
+        self.root.join(path)
+    }
+
+    /// Lays out the rows shown, reading from disk the folders shown that were not read yet.
+    fn rebuild(&mut self) {
+        if !self.modified_only {
+            let unread: Vec<String> = std::iter::once("")
+                .chain(self.expanded.iter().map(String::as_str))
+                .filter(|folder| !self.on_disk.contains_key(*folder))
+                .map(str::to_owned)
+                .collect();
+            for folder in unread {
+                let entries = read_folder(&self.root, &folder);
+                self.on_disk.insert(folder, entries);
+            }
+        }
+        let mut rows = Vec::new();
+        self.push_rows("", 0, &mut rows);
+        self.rows = rows;
+    }
+
+    /// Appends the rows of `folder`'s entries, and of the open folders among them, depth first.
+    fn push_rows(&self, folder: &str, depth: usize, rows: &mut Vec<TreeRow>) {
+        let mut entries: BTreeSet<&Entry> =
+            self.changed.get(folder).into_iter().flatten().collect();
+        if !self.modified_only {
+            entries.extend(self.on_disk.get(folder).into_iter().flatten());
+        }
+        for entry in entries {
+            let path = match folder {
+                "" => entry.name.clone(),
+                folder => format!("{folder}/{}", entry.name),
+            };
+            let expanded = !entry.is_file && self.expanded.contains(&path);
+            rows.push(TreeRow {
+                depth,
+                folder: !entry.is_file,
+                expanded,
+                mark: self.marks.get(&path).copied(),
+                holds_changes: !entry.is_file && self.changed.contains_key(&path),
+                path,
+            });
+            if expanded {
+                let path = rows[rows.len() - 1].path.clone();
+                self.push_rows(&path, depth + 1, rows);
+            }
+        }
+    }
+}
+
+/// Adds the changed file or folder at `path` to the entries of its folder, and each folder above
+/// it to the entries of its own, up to the first one already there.
+fn add_change(changed: &mut HashMap<String, BTreeSet<Entry>>, path: &str, folder: bool) {
+    let mut rest = path;
+    let mut is_file = !folder;
+    loop {
+        let (folder, name) = rest.rsplit_once('/').unwrap_or(("", rest));
+        let entry = Entry {
+            is_file,
+            name: name.to_owned(),
+        };
+        let added = match changed.get_mut(folder) {
+            Some(entries) => entries.insert(entry),
+            None => {
+                changed.insert(folder.to_owned(), BTreeSet::from([entry]));
+                true
+            }
+        };
+        if !added || folder.is_empty() {
+            return;
+        }
+        rest = folder;
+        is_file = false;
+    }
+}
+
+/// The entries of `folder`, from the working tree's `root`, leaving out Lore's own data. A folder
+/// that can't be read has none, and names that aren't UTF-8 are left out.
+// ponytail: reads on the UI thread when a folder is opened; move to a thread if folders of
+// hundreds of thousands of files or slow network drives stall the window.
+fn read_folder(root: &Path, folder: &str) -> BTreeSet<Entry> {
+    let Ok(dir) = std::fs::read_dir(root.join(folder)) else {
+        return BTreeSet::new();
+    };
+    dir.flatten()
+        .filter_map(|item| {
+            let name = item.file_name().into_string().ok()?;
+            if folder.is_empty() && METADATA_FOLDERS.contains(&name.as_str()) {
+                return None;
+            }
+            Some(Entry {
+                is_file: !item.file_type().ok()?.is_dir(),
+                name,
+            })
+        })
+        .collect()
+}
+
+/// What the preview of a file shows.
+#[derive(Debug, Clone)]
+pub enum Preview {
+    /// A text file, up to [`PREVIEW_CAP`].
+    Text(TextPreview),
+    /// An image, decoded by egui from the bytes under the URI.
+    Image { uri: String, bytes: Arc<[u8]> },
+    /// Any other file: its type, from its extension, and its size.
+    Binary { kind: String, size: u64 },
+    /// Nothing is at the path: the file was deleted or moved away.
+    Missing,
+}
+
+/// The start of a text file, split into lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextPreview {
+    pub text: String,
+    /// The byte offset each line starts at.
+    starts: Vec<usize>,
+    /// The file is longer than the text read.
+    pub cut: bool,
+    pub markdown: bool,
+}
+
+impl TextPreview {
+    pub fn new(text: String, cut: bool, markdown: bool) -> Self {
+        let starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(index, _)| index + 1))
+            .filter(|&start| start < text.len())
+            .collect();
+        Self {
+            text,
+            starts,
+            cut,
+            markdown,
+        }
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// The line at `index`, without its line ending.
+    pub fn line(&self, index: usize) -> &str {
+        let end = self
+            .starts
+            .get(index + 1)
+            .map_or(self.text.len(), |&end| end);
+        self.text[self.starts[index]..end].trim_end_matches(['\n', '\r'])
+    }
+}
+
+/// Reads the preview of the file at `path`: text up to [`PREVIEW_CAP`], an image up to
+/// [`IMAGE_CAP`], and the type and size of anything else.
+// ponytail: reads on the UI thread when a file is selected, bounded by the caps; move to a
+// thread if slow drives stall the window.
+pub fn read_preview(path: &Path) -> Preview {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Preview::Missing;
+    };
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let binary = || Preview::Binary {
+        kind: match extension.as_str() {
+            "" => "Binary file".to_owned(),
+            extension => format!("{} file", extension.to_ascii_uppercase()),
+        },
+        size: metadata.len(),
+    };
+    let image = IMAGE_EXTENSIONS.contains(&extension.as_str());
+    if image && metadata.len() > IMAGE_CAP {
+        return binary();
+    }
+    let cap = if image { IMAGE_CAP } else { PREVIEW_CAP as u64 };
+    let mut bytes = Vec::with_capacity(metadata.len().min(cap) as usize);
+    if std::fs::File::open(path)
+        .and_then(|file| file.take(cap).read_to_end(&mut bytes))
+        .is_err()
+    {
+        return binary();
+    }
+    if image {
+        return Preview::Image {
+            uri: format!("bytes://{}", path.display()),
+            bytes: bytes.into(),
+        };
+    }
+    if bytes.contains(&0) {
+        return binary();
+    }
+    let cut = metadata.len() > PREVIEW_CAP as u64;
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        // The cap can fall inside a character; only bytes that aren't UTF-8 make it binary.
+        Err(err) if cut && err.utf8_error().error_len().is_none() => {
+            let valid = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).unwrap_or_default()
+        }
+        Err(_) => return binary(),
+    };
+    let markdown = matches!(extension.as_str(), "md" | "markdown");
+    Preview::Text(TextPreview::new(text, cut, markdown))
+}

@@ -1,0 +1,235 @@
+// SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-License-Identifier: MIT
+use lore::interface::LoreFileAction;
+use lore_base::test_util::TempDir;
+use lore_desktop::files::FileTree;
+use lore_desktop::files::PREVIEW_CAP;
+use lore_desktop::files::Preview;
+use lore_desktop::files::TextPreview;
+use lore_desktop::files::read_preview;
+use lore_desktop::status::FileRow;
+use lore_desktop::status::Section;
+
+fn change(path: &str, action: LoreFileAction, section: Section) -> FileRow {
+    FileRow {
+        path: path.to_owned(),
+        from_path: None,
+        action,
+        size: 0,
+        section,
+        folder: false,
+    }
+}
+
+fn folder_change(path: &str, action: LoreFileAction) -> FileRow {
+    FileRow {
+        folder: true,
+        ..change(path, action, Section::Unstaged)
+    }
+}
+
+/// A working tree of `a/one.txt`, `a/two.txt`, `b/three.txt` and `top.txt`, with Lore's own
+/// data in `.lore`.
+fn working_tree() -> TempDir {
+    let dir = TempDir::new("desktop-files-");
+    for folder in ["a", "b", ".lore"] {
+        std::fs::create_dir(dir.child(folder)).unwrap();
+    }
+    for file in [
+        "a/one.txt",
+        "a/two.txt",
+        "b/three.txt",
+        "top.txt",
+        ".lore/data",
+    ] {
+        std::fs::write(dir.child(file), b"text").unwrap();
+    }
+    dir
+}
+
+/// The tree's rows as `(depth, name, mark letter or folder dot)`.
+fn rows(tree: &FileTree) -> Vec<(usize, String, &'static str)> {
+    tree.rows
+        .iter()
+        .map(|row| {
+            let mark = match (row.mark, row.holds_changes) {
+                (Some(mark), _) if mark.conflict => "!",
+                (Some(mark), _) => match mark.action {
+                    LoreFileAction::Add => "A",
+                    LoreFileAction::Delete => "D",
+                    _ => "M",
+                },
+                (None, true) => "●",
+                (None, false) => "",
+            };
+            (row.depth, row.name().to_owned(), mark)
+        })
+        .collect()
+}
+
+fn row(depth: usize, name: &str, mark: &'static str) -> (usize, String, &'static str) {
+    (depth, name.to_owned(), mark)
+}
+
+fn changes() -> Vec<FileRow> {
+    vec![
+        change("a/one.txt", LoreFileAction::Keep, Section::Unstaged),
+        change("a/gone.txt", LoreFileAction::Delete, Section::Staged),
+        // The status lists a folder added or deleted whole, before or after what it held.
+        change("a/old/x.txt", LoreFileAction::Delete, Section::Unstaged),
+        folder_change("a/old", LoreFileAction::Delete),
+        folder_change("c/d", LoreFileAction::Add),
+        change("c/d/new.txt", LoreFileAction::Add, Section::Unstaged),
+    ]
+}
+
+#[test]
+fn the_tree_marks_changes_and_keeps_files_deleted_from_disk() {
+    let dir = working_tree();
+    let mut tree = FileTree::default();
+    tree.open(dir.path().to_str().unwrap());
+    tree.set_changes(&changes());
+    // Folders come first, a folder holding a change has a dot, and `.lore` is left out.
+    assert_eq!(
+        rows(&tree),
+        [
+            row(0, "a", "●"),
+            row(0, "b", ""),
+            row(0, "c", "●"),
+            row(0, "top.txt", "")
+        ]
+    );
+    tree.toggle("a");
+    tree.toggle("c");
+    tree.toggle("c/d");
+    assert_eq!(
+        rows(&tree),
+        [
+            row(0, "a", "●"),
+            row(1, "old", "D"),
+            row(1, "gone.txt", "D"),
+            row(1, "one.txt", "M"),
+            row(1, "two.txt", ""),
+            row(0, "b", ""),
+            row(0, "c", "●"),
+            row(1, "d", "A"),
+            row(2, "new.txt", "A"),
+            row(0, "top.txt", ""),
+        ]
+    );
+    tree.toggle("a");
+    assert_eq!(rows(&tree)[..2], [row(0, "a", "●"), row(0, "b", "")]);
+}
+
+#[test]
+fn changed_files_only_hides_the_rest_of_the_working_tree() {
+    let dir = working_tree();
+    let mut tree = FileTree::default();
+    tree.open(dir.path().to_str().unwrap());
+    tree.toggle("a");
+    tree.set_modified_only(true);
+    tree.set_changes(&changes());
+    assert_eq!(
+        rows(&tree),
+        [
+            row(0, "a", "●"),
+            row(1, "old", "D"),
+            row(1, "gone.txt", "D"),
+            row(1, "one.txt", "M"),
+            row(0, "c", "●"),
+        ]
+    );
+    tree.set_modified_only(false);
+    assert_eq!(rows(&tree).len(), 8);
+}
+
+#[test]
+fn a_new_status_reads_the_folders_shown_from_disk_again() {
+    let dir = working_tree();
+    let mut tree = FileTree::default();
+    tree.open(dir.path().to_str().unwrap());
+    tree.set_changes(&[]);
+    std::fs::write(dir.child("later.txt"), b"text").unwrap();
+    assert!(!rows(&tree).contains(&row(0, "later.txt", "")));
+    tree.set_changes(&[]);
+    assert!(rows(&tree).contains(&row(0, "later.txt", "")));
+}
+
+#[test]
+fn a_file_listed_twice_keeps_its_conflict() {
+    for sections in [
+        [Section::Unmerged, Section::Unstaged],
+        [Section::Unstaged, Section::Unmerged],
+    ] {
+        let mut tree = FileTree::default();
+        tree.set_modified_only(true);
+        tree.set_changes(&sections.map(|section| change("f.txt", LoreFileAction::Keep, section)));
+        assert_eq!(rows(&tree), [row(0, "f.txt", "!")]);
+    }
+}
+
+#[test]
+fn text_splits_into_lines_without_their_endings() {
+    let text = TextPreview::new("one\r\ntwo\n\nfour".to_owned(), false, false);
+    let lines: Vec<&str> = (0..text.line_count()).map(|i| text.line(i)).collect();
+    assert_eq!(lines, ["one", "two", "", "four"]);
+    assert_eq!(
+        TextPreview::new("end\n".to_owned(), false, false).line_count(),
+        1
+    );
+    assert_eq!(
+        TextPreview::new(String::new(), false, false).line_count(),
+        0
+    );
+}
+
+#[test]
+fn a_preview_tells_text_markdown_images_and_binaries_apart() {
+    let dir = TempDir::new("desktop-preview-");
+    let write = |name: &str, bytes: &[u8]| {
+        std::fs::write(dir.child(name), bytes).unwrap();
+        read_preview(&dir.child(name))
+    };
+    match write("notes.txt", b"hello\nworld\n") {
+        Preview::Text(text) => {
+            assert_eq!(text.line(1), "world");
+            assert!(!text.cut && !text.markdown);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(write("README.md", b"# Title\n"), Preview::Text(text) if text.markdown));
+    assert!(matches!(
+        write("photo.PNG", b"not decoded here"),
+        Preview::Image { .. }
+    ));
+    match write("mesh.uasset", b"bin\0ary") {
+        Preview::Binary { kind, size } => assert_eq!((kind.as_str(), size), ("UASSET file", 7)),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(write("noext", b"\0"), Preview::Binary { kind, .. } if kind == "Binary file"));
+    // Bytes that aren't UTF-8 make a file binary.
+    assert!(matches!(
+        write("latin1.txt", b"caf\xe9 au lait"),
+        Preview::Binary { .. }
+    ));
+    assert!(matches!(
+        read_preview(&dir.child("absent.txt")),
+        Preview::Missing
+    ));
+}
+
+#[test]
+fn a_long_text_file_is_cut_at_the_cap_on_a_character_boundary() {
+    let dir = TempDir::new("desktop-preview-cap-");
+    // The cap falls inside the two bytes of the `é` that starts at the cap's last byte.
+    let mut bytes = vec![b'a'; PREVIEW_CAP - 1];
+    bytes.extend("é and more".as_bytes());
+    std::fs::write(dir.child("long.txt"), &bytes).unwrap();
+    match read_preview(&dir.child("long.txt")) {
+        Preview::Text(text) => {
+            assert!(text.cut);
+            assert_eq!(text.text.len(), PREVIEW_CAP - 1);
+        }
+        other => panic!("{other:?}"),
+    }
+}

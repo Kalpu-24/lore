@@ -15,6 +15,7 @@ fn file(path: &str, section: Section) -> StatusMessage {
         action: LoreFileAction::Keep,
         size: 0,
         section,
+        folder: false,
     })
 }
 

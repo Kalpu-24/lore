@@ -88,9 +88,15 @@ million-row lists, and one native binary. In build order, foundations first:
       and the remotes are kept with the open tabs. Start from takes a branch name or a revision.
       A failed list offers Sign in. No Cancel clone: the library can't cancel a call. Checked by
       hand against a local `loreserver`: create local and commit, list a server, clone a branch.
-- [ ] File browser: a tree with change icons, a dot on folders holding changes, a modified-only
+- [x] File browser: a tree with change icons, a dot on folders holding changes, a modified-only
       filter; previews of text (with its changes inline), Markdown (rendered or code) and images;
-      type and size for other binaries.
+      type and size for other binaries. The Files view reads a folder from disk when it is first
+      opened, and again after each status read; deleted files and folders stay in the tree from the
+      status. A changed text file opens on its side-by-side diff, with a Changes / File switch.
+      Text is read up to 1 MB and images up to 64 MB. Markdown is rendered line by line: headings,
+      lists, quotes and code blocks, without inline emphasis, links or tables. Checked by hand
+      against a local `loreserver`: modified, deleted, added and whole-folder changes marked, and
+      text, Markdown, PNG and binary previews read.
 - [ ] Commit view: checkboxes per file and folder, Stage all / Unstage all / Revert all, a Summary
       (up to 72 characters) and a Description, and a button naming the branch.
 - [ ] Revisions: another branch's history through a branch selector, descriptions expanded in

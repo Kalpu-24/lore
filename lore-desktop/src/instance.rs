@@ -11,6 +11,7 @@ use lore::branch::LoreBranchListArgs;
 use lore::file::DEFAULT_CONTEXT_LINES;
 use lore::file::LoreFileDiffArgs;
 use lore::interface::LoreArray;
+use lore::interface::LoreFileAction;
 use lore::lock::LoreLockFileQueryArgs;
 use lore::notification::LoreNotificationSubscribeArgs;
 use lore::notification::LoreNotificationUnsubscribeArgs;
@@ -23,6 +24,12 @@ use crate::diff::DIFF_CAP;
 use crate::diff::DiffMessage;
 use crate::diff::DiffModel;
 use crate::diff::RowKind;
+use crate::files::FileTree;
+use crate::files::Mark;
+use crate::files::PREVIEW_CAP;
+use crate::files::Preview;
+use crate::files::TextPreview;
+use crate::files::read_preview;
 use crate::history::HistoryMessage;
 use crate::history::HistoryModel;
 use crate::home::HomeAction;
@@ -47,6 +54,9 @@ use crate::worker::spawn_read;
 use crate::worker::spawn_status;
 
 const ROW_HEIGHT: f32 = 18.0;
+
+/// The colour of added lines and files.
+const ADDED: egui::Color32 = egui::Color32::from_rgb(0x3f, 0xa3, 0x4d);
 
 /// One repository instance and its status.
 #[lore_macro::test_pub]
@@ -94,6 +104,11 @@ pub struct Instance {
     newly_read: Option<String>,
     /// The path last given to `newly_read`.
     recorded: Option<String>,
+    tree: FileTree,
+    /// The preview of the file selected in the tree.
+    preview: Option<Preview>,
+    /// A Markdown preview shows its source rather than the rendered text.
+    markdown_source: bool,
 }
 
 impl Drop for Instance {
@@ -106,6 +121,7 @@ impl Drop for Instance {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Changes,
+    Files,
     History,
     Branches,
     Locks,
@@ -140,6 +156,9 @@ impl Instance {
             home: HomeState::default(),
             newly_read: None,
             recorded: None,
+            tree: FileTree::default(),
+            preview: None,
+            markdown_source: false,
             instance_path,
         }
     }
@@ -333,6 +352,33 @@ impl Instance {
         self.diff = Some((self.view, diff));
     }
 
+    /// Selects the file at `path` in the tree and reads its preview. With `changes`, a changed
+    /// text file shows its diff against the current revision in place of its text.
+    fn select_file(&mut self, ctx: &egui::Context, path: String, changes: bool) {
+        // egui keeps a decoded image until told to forget it.
+        if let Some(Preview::Image { uri, .. }) = &self.preview {
+            ctx.forget_image(uri);
+        }
+        let preview = read_preview(&self.tree.disk_path(&path));
+        let textual = matches!(preview, Preview::Text(_) | Preview::Missing);
+        if changes && textual && self.tree.mark(&path).is_some() {
+            self.open_diff(ctx, &path, "", "");
+        } else if matches!(self.diff, Some((View::Files, _))) {
+            self.diff = None;
+            self.diff_messages = None;
+        }
+        self.tree.selected = Some(path);
+        self.preview = Some(preview);
+    }
+
+    /// Reads the selected file's preview again, keeping its diff shown if it was.
+    fn reread_selected(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.tree.selected.clone() {
+            let changes = matches!(self.diff, Some((View::Files, _)));
+            self.select_file(ctx, path, changes);
+        }
+    }
+
     /// Reads the branch's history, replacing the last one read.
     fn load_history(&mut self, ctx: &egui::Context) {
         if self.history.progress == Progress::Running || self.path().is_empty() {
@@ -462,6 +508,15 @@ impl Instance {
                 self.newly_read = self.recorded.clone();
             }
             self.subscribe(ctx);
+            self.tree.open(self.instance_path.trim());
+            self.tree.set_changes(
+                Section::ALL
+                    .into_iter()
+                    .flat_map(|section| self.status.files(section)),
+            );
+            if self.view == View::Files {
+                self.reread_selected(ctx);
+            }
         }
         if finished && self.status.is_running() {
             self.status.apply(StatusMessage::Complete(Err(
@@ -553,7 +608,7 @@ impl Instance {
             if entered || refresh || scan {
                 self.run(ui.ctx(), scan, Change::None);
                 match self.view {
-                    View::Changes => {}
+                    View::Changes | View::Files => {}
                     View::History => self.load_history(ui.ctx()),
                     View::Branches => self.load_branches(ui.ctx()),
                     View::Locks => self.load_locks(ui.ctx()),
@@ -562,6 +617,10 @@ impl Instance {
         });
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.view, View::Changes, "Changes");
+            let files = ui.selectable_value(&mut self.view, View::Files, "Files");
+            if files.clicked() {
+                self.reread_selected(ui.ctx());
+            }
             let history = ui.selectable_value(&mut self.view, View::History, "History");
             if history.clicked() && self.history.progress == Progress::Idle {
                 self.load_history(ui.ctx());
@@ -936,7 +995,8 @@ impl Instance {
             self.toolbar(ui);
             ui.add_space(4.0);
         });
-        if matches!(&self.diff, Some((view, _)) if *view == self.view) {
+        // The Files view shows its diff in its preview.
+        if self.view != View::Files && matches!(&self.diff, Some((view, _)) if *view == self.view) {
             egui::Panel::right("diff")
                 .resizable(true)
                 .default_size(ui.available_width() * 0.55)
@@ -955,6 +1015,14 @@ impl Instance {
                     ui.separator();
                     self.files(ui);
                 });
+            }
+            View::Files => {
+                egui::Panel::right("preview")
+                    .resizable(true)
+                    .default_size(ui.available_width() * 0.6)
+                    .min_size(240.0)
+                    .show(ui, |ui| self.preview_panel(ui));
+                egui::CentralPanel::default().show(ui, |ui| self.file_tree(ui));
             }
             View::History => {
                 if self.history.selected.is_some() {
@@ -1345,6 +1413,18 @@ impl Instance {
                 .clicked();
             ui.strong(&diff.path);
         });
+        self.diff_body(ui);
+        if close {
+            self.diff = None;
+            self.diff_messages = None;
+        }
+    }
+
+    /// The open diff's sides and rows, under a header its caller draws.
+    fn diff_body(&self, ui: &mut egui::Ui) {
+        let Some((_, diff)) = &self.diff else {
+            return;
+        };
         ui.weak(&diff.sides);
         match &diff.progress {
             Progress::Running => {
@@ -1369,7 +1449,6 @@ impl Instance {
         }
         ui.separator();
         let removed = ui.visuals().error_fg_color;
-        let added = egui::Color32::from_rgb(0x3f, 0xa3, 0x4d);
         let text_width = ((ui.available_width() - 2.0 * 44.0) / 2.0).max(80.0);
         let rows = &diff.rows;
         TableBuilder::new(ui)
@@ -1390,7 +1469,7 @@ impl Instance {
                         row.col(|_| {});
                         return;
                     }
-                    for (side, colour) in [(&line.old, removed), (&line.new, added)] {
+                    for (side, colour) in [(&line.old, removed), (&line.new, ADDED)] {
                         let changed = line.kind != RowKind::Context;
                         row.col(|ui| {
                             if let Some((number, _)) = side {
@@ -1406,9 +1485,221 @@ impl Instance {
                     }
                 });
             });
-        if close {
-            self.diff = None;
-            self.diff_messages = None;
+    }
+
+    /// The working tree as a tree, marked with its changes; a click opens a folder or previews a
+    /// file.
+    fn file_tree(&mut self, ui: &mut egui::Ui) {
+        let mut modified_only = self.tree.modified_only;
+        if ui
+            .checkbox(&mut modified_only, "Changed files only")
+            .changed()
+        {
+            self.tree.set_modified_only(modified_only);
+        }
+        if let Progress::Failed(message) = &self.status.progress {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+        if self.tree.rows.is_empty() && self.status.progress == Progress::Done {
+            ui.label(if modified_only {
+                "No changes."
+            } else {
+                "The working tree is empty."
+            });
+        }
+        ui.separator();
+        let mut clicked = None;
+        let tree = &self.tree;
+        let warn = ui.visuals().warn_fg_color;
+        TableBuilder::new(ui)
+            .striped(true)
+            .sense(egui::Sense::click())
+            .column(Column::remainder().clip(true))
+            .body(|body| {
+                body.rows(ROW_HEIGHT, tree.rows.len(), |mut row| {
+                    let entry = &tree.rows[row.index()];
+                    row.set_selected(tree.selected.as_deref() == Some(entry.path.as_str()));
+                    row.col(|ui| {
+                        ui.add_space(entry.depth as f32 * 14.0);
+                        if entry.folder {
+                            ui.label(if entry.expanded { "▾" } else { "▸" });
+                            ui.label(entry.name());
+                            if let Some(mark) = entry.mark {
+                                mark_label(ui, mark);
+                            } else if entry.holds_changes {
+                                ui.colored_label(warn, "●")
+                                    .on_hover_text("Holds changed files");
+                            }
+                        } else {
+                            ui.add_space(14.0);
+                            ui.label(entry.name());
+                            if let Some(mark) = entry.mark {
+                                mark_label(ui, mark);
+                            }
+                        }
+                    });
+                    if row.response().clicked() {
+                        clicked = Some((entry.path.clone(), entry.folder, entry.mark));
+                    }
+                });
+            });
+        match clicked {
+            Some((path, true, _)) => self.tree.toggle(&path),
+            Some((path, false, mark)) => {
+                // An added file's diff is all of it, so its text shows first.
+                let changes = mark.is_some_and(|mark| mark.action != LoreFileAction::Add);
+                self.select_file(ui.ctx(), path, changes);
+            }
+            None => {}
+        }
+    }
+
+    /// The selected file: its changes, its text, Markdown or image, or its type and size.
+    fn preview_panel(&mut self, ui: &mut egui::Ui) {
+        let (Some(path), Some(preview)) = (&self.tree.selected, &self.preview) else {
+            ui.add_space(8.0);
+            ui.weak("Select a file to preview it.");
+            return;
+        };
+        let path = path.clone();
+        let mark = self.tree.mark(&path);
+        let showing_changes = matches!(self.diff, Some((View::Files, _)));
+        let mut changes = showing_changes;
+        let mut markdown_source = self.markdown_source;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong(&path);
+            if let Some(mark) = mark {
+                mark_label(ui, mark);
+            }
+        });
+        let textual = matches!(preview, Preview::Text(_) | Preview::Missing);
+        ui.horizontal(|ui| {
+            if mark.is_some() && textual {
+                ui.selectable_value(&mut changes, true, "Changes");
+                ui.selectable_value(&mut changes, false, "File");
+            }
+            if let Preview::Text(text) = preview
+                && text.markdown
+                && !changes
+            {
+                ui.separator();
+                ui.selectable_value(&mut markdown_source, false, "Rendered");
+                ui.selectable_value(&mut markdown_source, true, "Source");
+            }
+        });
+        ui.separator();
+        if showing_changes {
+            self.diff_body(ui);
+        } else {
+            match preview {
+                Preview::Text(text) if text.markdown && !markdown_source => {
+                    egui::ScrollArea::both()
+                        .auto_shrink(false)
+                        .show(ui, |ui| markdown(ui, &text.text));
+                }
+                Preview::Text(text) => text_lines(ui, text),
+                Preview::Image { uri, bytes } => {
+                    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                        ui.add(egui::Image::from_bytes(uri.clone(), bytes.clone()).shrink_to_fit());
+                    });
+                }
+                Preview::Binary { kind, size } => {
+                    ui.label(kind);
+                    ui.weak(format!("{size} B"));
+                }
+                Preview::Missing => {
+                    ui.weak("The file is not in the working tree.");
+                }
+            }
+        }
+        self.markdown_source = markdown_source;
+        if changes != showing_changes {
+            self.select_file(ui.ctx(), path, changes);
+        }
+    }
+}
+
+/// A file's change as a letter in its colour, with the change named on hover.
+fn mark_label(ui: &mut egui::Ui, mark: Mark) {
+    let visuals = ui.visuals();
+    let (letter, colour, name) = match mark.action {
+        _ if mark.conflict => ("!", visuals.error_fg_color, "conflict"),
+        LoreFileAction::Add => ("A", ADDED, "added"),
+        LoreFileAction::Keep => ("M", visuals.warn_fg_color, "modified"),
+        LoreFileAction::Delete => ("D", visuals.error_fg_color, "deleted"),
+        LoreFileAction::Move => ("R", visuals.hyperlink_color, "moved"),
+        LoreFileAction::Copy => ("C", visuals.hyperlink_color, "copied"),
+    };
+    ui.colored_label(colour, egui::RichText::new(letter).strong())
+        .on_hover_text(name);
+}
+
+/// A text file's lines with their numbers, drawing only the lines in view.
+fn text_lines(ui: &mut egui::Ui, text: &TextPreview) {
+    if text.cut {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!(
+                "The file is cut at {} MB; the rest is not shown.",
+                PREVIEW_CAP >> 20
+            ),
+        );
+    }
+    TableBuilder::new(ui)
+        .column(Column::exact(48.0))
+        .column(Column::remainder().clip(true))
+        .body(|body| {
+            body.rows(ROW_HEIGHT, text.line_count(), |mut row| {
+                let index = row.index();
+                row.col(|ui| {
+                    ui.weak((index + 1).to_string());
+                });
+                row.col(|ui| {
+                    ui.label(egui::RichText::new(text.line(index)).monospace());
+                });
+            });
+        });
+}
+
+/// Markdown as formatted text: headings, lists, quotes and code blocks.
+// ponytail: line by line, with no inline emphasis, links or tables, and every line laid out each
+// frame; use a CommonMark renderer if previews need more.
+fn markdown(ui: &mut egui::Ui, text: &str) {
+    let mut code = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            code = !code;
+            continue;
+        }
+        if code {
+            ui.label(egui::RichText::new(line).monospace());
+            continue;
+        }
+        let level = trimmed.bytes().take_while(|&byte| byte == b'#').count();
+        if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
+            let size = [22.0, 19.0, 17.0, 15.0, 14.0, 13.0][level - 1];
+            ui.label(
+                egui::RichText::new(trimmed[level..].trim())
+                    .size(size)
+                    .strong(),
+            );
+        } else if let Some(item) = ["- ", "* ", "+ "]
+            .into_iter()
+            .find_map(|bullet| trimmed.strip_prefix(bullet))
+        {
+            let indent = (line.len() - trimmed.len()) as f32 * 6.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(indent);
+                ui.label(format!("•  {item}"));
+            });
+        } else if let Some(quote) = trimmed.strip_prefix('>') {
+            ui.label(egui::RichText::new(quote.trim()).italics().weak());
+        } else if trimmed.is_empty() {
+            ui.add_space(6.0);
+        } else {
+            ui.label(line);
         }
     }
 }

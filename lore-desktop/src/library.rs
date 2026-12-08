@@ -115,8 +115,13 @@ pub fn check_repository_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `path` is the root of a Lore working tree: it holds a `.lore` folder, or the `.urc`
-/// folder older instances have.
+/// The folders in a working tree's root that hold Lore's own data: `.lore`, or the `.urc` older
+/// instances have.
+pub const METADATA_FOLDERS: [&str; 2] = [".lore", ".urc"];
+
+/// Whether `path` is the root of a Lore working tree: it holds one of [`METADATA_FOLDERS`].
 pub fn is_working_tree(path: &Path) -> bool {
-    path.join(".lore").is_dir() || path.join(".urc").is_dir()
+    METADATA_FOLDERS
+        .iter()
+        .any(|folder| path.join(folder).is_dir())
 }

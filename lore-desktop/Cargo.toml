@@ -8,7 +8,9 @@ description = "Lore desktop client"
 [dependencies]
 chrono = { workspace = true }
 eframe = { version = "0.37.0", features = ["persistence"] }
-egui_extras = "0.37.0"
+egui_extras = { version = "0.37.0", features = ["image"] }
+# The image formats the file preview decodes.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 lore = { workspace = true }
 lore-macro = { workspace = true }
 parking_lot = { workspace = true }
@@ -19,6 +21,7 @@ test-util = []
 
 [dev-dependencies]
 lore-desktop = { path = ".", features = ["test-util"] }
+lore-base = { workspace = true, features = ["test-util"] }
 # Only to build library events in tests; the client reaches the library through `lore` alone.
 lore-revision = { workspace = true }
 

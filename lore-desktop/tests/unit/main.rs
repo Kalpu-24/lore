@@ -5,6 +5,7 @@
 mod app;
 mod branches;
 mod diff;
+mod files;
 mod history;
 mod library;
 mod locks;

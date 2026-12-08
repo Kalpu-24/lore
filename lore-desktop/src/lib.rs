@@ -9,6 +9,7 @@
 pub mod app;
 pub mod branches;
 pub mod diff;
+pub mod files;
 pub mod history;
 pub mod home;
 pub mod instance;

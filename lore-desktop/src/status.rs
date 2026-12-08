@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use lore::interface::LoreEvent;
 use lore::interface::LoreFileAction;
+use lore::interface::LoreNodeType;
 
 /// Where the active branch stands against its remote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +129,8 @@ pub struct FileRow {
     pub action: LoreFileAction,
     pub size: u64,
     pub section: Section,
+    /// The path is a folder: one added or deleted with what it holds.
+    pub folder: bool,
 }
 
 /// What a status call reports, copied out of its events, which live only for their callback.
@@ -178,6 +181,7 @@ impl StatusMessage {
                     data.flag_staged != 0,
                     data.flag_conflict_unresolved != 0,
                 ),
+                folder: data.r#type == LoreNodeType::Directory,
             })),
             LoreEvent::RevisionSyncProgress(data) => {
                 let done = data.file_update + data.file_delete;
