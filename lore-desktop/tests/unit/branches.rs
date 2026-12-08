@@ -3,6 +3,11 @@
 use lore_desktop::branches::BranchMessage;
 use lore_desktop::branches::BranchModel;
 use lore_desktop::branches::BranchRow;
+use lore_desktop::branches::CONFLICTS_SHOWN;
+use lore_desktop::branches::MergeCheck;
+use lore_desktop::branches::MergeCheckMessage;
+use lore_desktop::branches::check_branch_name;
+use lore_desktop::instance::merge_check_summary;
 use lore_desktop::status::Progress;
 
 fn branch(name: &str, remote: bool, current: bool) -> BranchMessage {
@@ -10,8 +15,72 @@ fn branch(name: &str, remote: bool, current: bool) -> BranchMessage {
         name: name.to_owned(),
         remote,
         current,
+        default: false,
         latest: String::new(),
     })
+}
+
+fn listed(names: &[&str]) -> BranchModel {
+    let mut model = BranchModel::default();
+    model.start();
+    for name in names {
+        model.apply(branch(name, false, false));
+        model.apply(branch(name, true, false));
+    }
+    model.apply(BranchMessage::Complete(Ok(())));
+    model
+}
+
+#[test]
+fn a_branch_held_locally_and_remotely_is_named_once() {
+    let model = listed(&["main", "feature"]);
+    assert_eq!(model.names().collect::<Vec<_>>(), ["feature", "main"]);
+}
+
+#[test]
+fn a_new_branch_name_follows_the_library_and_is_not_taken() {
+    let model = listed(&["main"]);
+    for good in ["feature", "Feature/Doors v2", "ünïcode", &"a".repeat(1000)] {
+        assert_eq!(check_branch_name(good, &model), Ok(()), "{good:?}");
+    }
+    for bad in [
+        "",
+        "main",
+        " leading",
+        "trailing ",
+        "tab\there",
+        &"a".repeat(1001),
+        // Reads as a branch id.
+        "0123456789abcdef0123456789ABCDEF",
+    ] {
+        assert!(check_branch_name(bad, &model).is_err(), "{bad:?}");
+    }
+    // Hexadecimal of another length is a name.
+    assert_eq!(check_branch_name("0123456789abcdef", &model), Ok(()));
+}
+
+#[test]
+fn a_merge_check_counts_changes_and_names_the_first_conflicts() {
+    let mut check = MergeCheck {
+        progress: Progress::Running,
+        ..MergeCheck::default()
+    };
+    assert_eq!(merge_check_summary(&check), "Checking for conflicts…");
+    for _ in 0..3 {
+        check.apply(MergeCheckMessage::Change);
+    }
+    check.apply(MergeCheckMessage::Complete(Ok(())));
+    assert_eq!(check.conflict_count, 0);
+    assert!(merge_check_summary(&check).contains("no conflicts"));
+
+    let mut check = MergeCheck::default();
+    for index in 0..CONFLICTS_SHOWN + 2 {
+        check.apply(MergeCheckMessage::Conflict(format!("f{index}")));
+    }
+    check.apply(MergeCheckMessage::Complete(Ok(())));
+    assert_eq!(check.conflict_count, CONFLICTS_SHOWN + 2);
+    assert_eq!(check.conflicts.len(), CONFLICTS_SHOWN);
+    assert!(merge_check_summary(&check).ends_with("and 2 more"));
 }
 
 #[test]

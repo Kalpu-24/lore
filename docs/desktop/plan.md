@@ -114,9 +114,16 @@ million-row lists, and one native binary. In build order, foundations first:
       the library refuses it while files are modified, and Sync returns to the latest. Checked by
       hand on a local-only repository: a second branch's history, a sync to the first revision
       and back, and the refusal with a local edit.
-- [ ] Branches: a parent branch and name rules on create, a branch switcher in the toolbar that
+- [x] Branches: a parent branch and name rules on create, a branch switcher in the toolbar that
       waits while files are staged, a conflict check before a merge is confirmed, and tags for
-      the default, current, local and remote branches.
+      the default, current, local and remote branches. Create takes a parent, switched to first,
+      and checks the name as it is typed: the library's rules (not empty, at most 1000 bytes, not
+      32 hexadecimal digits, which read as a branch id), no space at either end or control
+      character, and not taken. Merge reads a branch diff with automatic resolution and confirms
+      with how many files merge cleanly and the first ten that conflict. The default branch is the
+      one with no branch points. Checked by hand on a local-only repository: a branch from another
+      while on main, the default tag, and the check before a clean and a conflicting merge. The
+      merge itself fails there with "No remote configured", which the Server item handles.
 - [ ] Conflicts: a three-way editor (Current, Base, Incoming, Result) that accepts either side per
       block, takes edits, and marks the file resolved; binary files picked side by side; several
       files resolved or unresolved at once.

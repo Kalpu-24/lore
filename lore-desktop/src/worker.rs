@@ -68,8 +68,13 @@ pub enum Change {
     LogIn,
     /// Remove every stored identity for the instance's auth service.
     LogOut,
-    /// Create a branch of this name at the current revision; the instance moves to it.
-    CreateBranch(String),
+    /// Create a branch of this name at the parent's latest revision, or at the current revision
+    /// without a parent; the instance moves to it.
+    CreateBranch {
+        name: String,
+        /// The branch to create it from, switched to first; empty for the current branch.
+        parent: String,
+    },
     /// Switch the instance to the branch of this name.
     Switch(String),
     /// Merge the branch of this name into the current one, committing when nothing conflicts.
@@ -211,6 +216,14 @@ fn run_request(request: StatusRequest, sink: impl Fn(StatusMessage) + Send + Syn
             return;
         }
     }
+    if let Change::CreateBranch { parent, .. } = &request.change
+        && !parent.is_empty()
+        && let Some(switch) = change_command(&request.instance_path, Change::Switch(parent.clone()))
+        && let Err(message) = run_change(change_globals.clone(), switch, &sink)
+    {
+        sink(StatusMessage::Complete(Err(message)));
+        return;
+    }
     if let Some(command) = change_command(&request.instance_path, request.change)
         && let Err(message) = run_change(change_globals, command, &sink)
     {
@@ -322,7 +335,7 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
             user_id: LoreString::from(""),
         }
         .into(),
-        Change::CreateBranch(name) => LoreBranchCreateArgs {
+        Change::CreateBranch { name, .. } => LoreBranchCreateArgs {
             branch: name.as_str().into(),
             category: LoreString::from(""),
             id: LoreString::from(""),

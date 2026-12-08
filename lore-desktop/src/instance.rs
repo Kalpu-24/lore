@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use eframe::egui;
 use egui_extras::Column;
 use egui_extras::TableBuilder;
+use lore::branch::LoreBranchDiffArgs;
 use lore::branch::LoreBranchListArgs;
 use lore::file::DEFAULT_CONTEXT_LINES;
 use lore::file::LoreFileDiffArgs;
@@ -20,6 +21,10 @@ use lore::revision::LoreRevisionInfoArgs;
 
 use crate::branches::BranchMessage;
 use crate::branches::BranchModel;
+use crate::branches::CONFLICTS_SHOWN;
+use crate::branches::MergeCheck;
+use crate::branches::MergeCheckMessage;
+use crate::branches::check_branch_name;
 use crate::diff::DIFF_CAP;
 use crate::diff::DiffMessage;
 use crate::diff::DiffModel;
@@ -98,6 +103,11 @@ pub struct Instance {
     branch_messages: Option<mpsc::Receiver<BranchMessage>>,
     /// The name typed for a new branch.
     new_branch: String,
+    /// The branch a new branch is created from; empty for the current one.
+    new_branch_parent: String,
+    /// What the merge waiting for confirmation does, as far as it has been read.
+    merge_check: MergeCheck,
+    merge_check_messages: Option<mpsc::Receiver<MergeCheckMessage>>,
     locks: LockModel,
     lock_messages: Option<mpsc::Receiver<LockMessage>>,
     /// The path typed to lock, relative to the instance's root.
@@ -158,6 +168,9 @@ impl Instance {
             branches: BranchModel::default(),
             branch_messages: None,
             new_branch: String::new(),
+            new_branch_parent: String::new(),
+            merge_check: MergeCheck::default(),
+            merge_check_messages: None,
             locks: LockModel::default(),
             lock_messages: None,
             lock_path: String::new(),
@@ -538,6 +551,10 @@ impl Instance {
             if self.view == View::Files {
                 self.reread_selected(ctx);
             }
+            // The toolbar's branch switcher lists them.
+            if self.branches.progress == Progress::Idle {
+                self.load_branches(ctx);
+            }
         }
         if finished && self.status.is_running() {
             self.status.apply(StatusMessage::Complete(Err(
@@ -576,6 +593,14 @@ impl Instance {
                     "the call ended without reporting".to_owned(),
                 )));
             }
+        }
+        let finished = drain(&mut self.merge_check_messages, |message| {
+            self.merge_check.apply(message);
+        });
+        if finished && self.merge_check.progress == Progress::Running {
+            self.merge_check.apply(MergeCheckMessage::Complete(Err(
+                "the call ended without reporting".to_owned(),
+            )));
         }
         let finished = drain(&mut self.branch_messages, |message| {
             self.branches.apply(message);
@@ -657,6 +682,9 @@ impl Instance {
             ui.separator();
             let idle = !self.status.is_running() && !self.path().is_empty();
             let mut change = None;
+            if let Some(name) = self.branch_switcher(ui, idle) {
+                change = Some(Change::Switch(name));
+            }
             if ui
                 .add_enabled(idle, egui::Button::new("Sync"))
                 .on_hover_text("Bring the working tree to the branch tip, merging if it diverged")
@@ -1033,6 +1061,15 @@ impl Instance {
                 ),
                 "Sync",
             ),
+            Some(Change::Merge(source)) => (
+                "Merge?",
+                format!(
+                    "Merge {source} into {}?\n\n{}",
+                    self.current_branch(),
+                    merge_check_summary(&self.merge_check)
+                ),
+                "Merge",
+            ),
             _ => return,
         };
         let mut answer = None;
@@ -1364,19 +1401,40 @@ impl Instance {
     fn branch_list(&mut self, ui: &mut egui::Ui) {
         let idle = !self.status.is_running();
         let mut change = None;
+        let mut merge_from = None;
+        let checked = check_branch_name(&self.new_branch, &self.branches);
         ui.horizontal(|ui| {
             let name = ui.add(
                 egui::TextEdit::singleline(&mut self.new_branch)
                     .hint_text("new branch name")
-                    .desired_width(220.0),
+                    .desired_width(200.0),
             );
             let entered = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let ready = idle && !self.new_branch.trim().is_empty();
+            ui.label("from");
+            let current = self.current_branch().to_owned();
+            egui::ComboBox::from_id_salt("new-branch-parent")
+                .selected_text(match self.new_branch_parent.as_str() {
+                    "" => format!("{current} (current)"),
+                    parent => parent.to_owned(),
+                })
+                .show_ui(ui, |ui| {
+                    let parent = &mut self.new_branch_parent;
+                    ui.selectable_value(parent, String::new(), format!("{current} (current)"));
+                    for name in self.branches.names().filter(|name| *name != current) {
+                        ui.selectable_value(parent, name.to_owned(), name);
+                    }
+                });
+            let ready = idle && checked.is_ok();
             let create = ui
                 .add_enabled(ready, egui::Button::new("Create"))
-                .on_hover_text("Create a branch at the current revision and switch to it");
+                .on_hover_text(
+                    "Create a branch from the latest of the branch chosen, and switch to it",
+                );
             if ready && (entered || create.clicked()) {
-                change = Some(Change::CreateBranch(self.new_branch.trim().to_owned()));
+                change = Some(Change::CreateBranch {
+                    name: self.new_branch.clone(),
+                    parent: self.new_branch_parent.clone(),
+                });
             }
             ui.separator();
             let selected = self.branches.selected_row().filter(|row| !row.current);
@@ -1394,13 +1452,19 @@ impl Instance {
                     egui::Button::new("Merge into current"),
                 )
                 .on_hover_text(
-                    "Merge the selected branch into the current one; conflicts appear in Changes",
+                    "Check what merging the selected branch into the current one does, then merge",
                 )
                 .on_disabled_hover_text("Select a branch other than the current one");
             if let (true, Some(name)) = (merge.clicked(), name) {
-                change = Some(Change::Merge(name));
+                merge_from = Some(name);
             }
         });
+        if let (false, Err(reason)) = (self.new_branch.is_empty(), &checked) {
+            ui.colored_label(ui.visuals().warn_fg_color, reason);
+        }
+        if let Some(name) = merge_from {
+            self.check_merge(ui.ctx(), name);
+        }
         match &self.status.progress {
             Progress::Running => {
                 ui.horizontal(|ui| {
@@ -1430,10 +1494,10 @@ impl Instance {
             .sense(egui::Sense::click())
             .column(Column::exact(20.0))
             .column(Column::remainder())
-            .column(Column::exact(70.0))
+            .column(Column::exact(180.0))
             .column(Column::exact(120.0))
             .header(ROW_HEIGHT, |mut header| {
-                for title in ["", "Branch", "Where", "Latest"] {
+                for title in ["", "Branch", "Tags", "Latest"] {
                     header.col(|ui| {
                         ui.weak(title);
                     });
@@ -1457,7 +1521,21 @@ impl Instance {
                         }
                     });
                     row.col(|ui| {
-                        ui.label(if branch.remote { "remote" } else { "local" });
+                        let visuals = ui.visuals();
+                        let mut tags = Vec::with_capacity(3);
+                        if branch.default {
+                            tags.push(("default", visuals.hyperlink_color));
+                        }
+                        if branch.current {
+                            tags.push(("current", ADDED));
+                        }
+                        tags.push(match branch.remote {
+                            true => ("remote", visuals.weak_text_color()),
+                            false => ("local", visuals.text_color()),
+                        });
+                        for (tag, colour) in tags {
+                            tag_label(ui, tag, colour);
+                        }
                     });
                     row.col(|ui| {
                         ui.weak(short(&branch.latest));
@@ -1471,11 +1549,77 @@ impl Instance {
             self.branches.selected = Some(index);
         }
         if let Some(change) = change {
-            if matches!(change, Change::CreateBranch(_)) {
+            if matches!(change, Change::CreateBranch { .. }) {
                 self.new_branch.clear();
+                self.new_branch_parent.clear();
             }
             self.run(ui.ctx(), false, change);
         }
+    }
+
+    /// The current branch, and a list of the others to switch to, which waits while files are
+    /// staged: a switch would carry them to the other branch. Returns the branch picked.
+    fn branch_switcher(&mut self, ui: &mut egui::Ui, idle: bool) -> Option<String> {
+        let current = self.current_branch().to_owned();
+        if current.is_empty() {
+            return None;
+        }
+        let staged = !self.status.files(Section::Staged).is_empty();
+        let mut picked = None;
+        ui.add_enabled_ui(idle && !staged, |ui| {
+            egui::ComboBox::from_id_salt("toolbar-branch")
+                .selected_text(&current)
+                .show_ui(ui, |ui| {
+                    for name in self.branches.names() {
+                        if ui.selectable_label(name == current, name).clicked() && name != current {
+                            picked = Some(name.to_owned());
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Switch branch")
+                .on_disabled_hover_text("Commit or unstage the staged files to switch branch");
+        });
+        picked
+    }
+
+    /// The current branch's name, or empty before the status is read.
+    fn current_branch(&self) -> &str {
+        self.status
+            .revision
+            .as_ref()
+            .map_or("", |revision| revision.branch.as_str())
+    }
+
+    /// Reads what merging `source` into the current branch does, and asks to confirm the merge
+    /// with what it found.
+    fn check_merge(&mut self, ctx: &egui::Context, source: String) {
+        let args = LoreBranchDiffArgs {
+            source: source.as_str().into(),
+            target: self.current_branch().into(),
+            path: "".into(),
+            auto_resolve: 1,
+        };
+        let (sink, receiver) = repainting_channel(ctx);
+        let mut check = MergeCheck {
+            progress: Progress::Running,
+            ..MergeCheck::default()
+        };
+        // A check started before is left to finish; its messages go nowhere.
+        match spawn_read(
+            self.path(),
+            args.into(),
+            MergeCheckMessage::from_event,
+            |error| MergeCheckMessage::Complete(Err(error)),
+            sink,
+        ) {
+            Ok(_) => self.merge_check_messages = Some(receiver),
+            Err(err) => check.apply(MergeCheckMessage::Complete(Err(format!(
+                "could not start a thread: {err}"
+            )))),
+        }
+        self.merge_check = check;
+        self.pending_confirm = Some(Change::Merge(source));
     }
 
     /// The locks the remote holds on the current branch, with locking a path and releasing the
@@ -1831,6 +1975,47 @@ impl Instance {
             self.select_file(ui.ctx(), path, changes);
         }
     }
+}
+
+/// What a merge check found, in a sentence or two.
+#[lore_macro::test_pub]
+fn merge_check_summary(check: &MergeCheck) -> String {
+    match &check.progress {
+        Progress::Idle | Progress::Running => "Checking for conflicts…".to_owned(),
+        Progress::Failed(error) => format!("The check for conflicts failed: {error}"),
+        Progress::Done if check.conflict_count == 0 => {
+            format!("{} file(s) change, with no conflicts.", check.changes)
+        }
+        Progress::Done => {
+            let mut summary = format!(
+                "{} file(s) merge cleanly, and {} conflict; resolve them in Changes before \
+                 committing the merge:",
+                check.changes, check.conflict_count
+            );
+            for path in &check.conflicts {
+                summary.push_str("\n  ");
+                summary.push_str(path);
+            }
+            if check.conflict_count > CONFLICTS_SHOWN {
+                summary.push_str(&format!(
+                    "\n  and {} more",
+                    check.conflict_count - CONFLICTS_SHOWN
+                ));
+            }
+            summary
+        }
+    }
+}
+
+/// A short word in a coloured frame, such as a branch's tag.
+fn tag_label(ui: &mut egui::Ui, tag: &str, colour: egui::Color32) {
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, colour))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(4, 0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(tag).small().color(colour));
+        });
 }
 
 /// A file's change as a letter in its colour, with the change named on hover.
