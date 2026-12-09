@@ -86,7 +86,12 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-/// A button in the accent colour, for the one action a region leads to.
-pub fn primary(text: impl Into<egui::WidgetText>) -> egui::Button<'static> {
-    egui::Button::new(text.into().color(Color32::WHITE)).fill(ACCENT)
+/// A button in the accent colour, for the one action a region leads to; a plain one while it is
+/// off, since egui fades a disabled button's text but not its fill.
+pub fn primary(text: impl Into<egui::WidgetText>, enabled: bool) -> egui::Button<'static> {
+    if enabled {
+        egui::Button::new(text.into().color(Color32::WHITE)).fill(ACCENT)
+    } else {
+        egui::Button::new(text)
+    }
 }

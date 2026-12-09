@@ -69,7 +69,9 @@ use crate::worker::repainting_channel;
 use crate::worker::spawn_read;
 use crate::worker::spawn_status;
 
-const ROW_HEIGHT: f32 = 18.0;
+/// The height of a row in a list, which fits a checkbox or button, and of a line of text or diff.
+const ROW_HEIGHT: f32 = 26.0;
+const LINE_HEIGHT: f32 = 18.0;
 
 /// The most characters a commit summary takes, so it fits one line of a revision list.
 const SUMMARY_LIMIT: usize = 72;
@@ -800,7 +802,7 @@ impl Instance {
             }
             if self.custom_view {
                 let pill = ui
-                    .add(egui::Button::new("⏷ Custom view").corner_radius(12))
+                    .add(egui::Button::new("👁 Custom view").corner_radius(12))
                     .on_hover_text(
                         "The working tree holds only the paths the view keeps; click to edit it",
                     );
@@ -832,7 +834,7 @@ impl Instance {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let browsing = matches!(self.view, View::Files | View::Changes);
-            if nav_tab(ui, "🗀 File browser", browsing).clicked() && self.view != View::Files {
+            if nav_tab(ui, "📁 File browser", browsing).clicked() && self.view != View::Files {
                 self.view = View::Files;
                 self.reread_selected(ui.ctx());
             }
@@ -842,7 +844,7 @@ impl Instance {
                     self.load_history(ui.ctx());
                 }
             }
-            if nav_tab(ui, "⑂ Branches", self.view == View::Branches).clicked() {
+            if nav_tab(ui, "🔀 Branches", self.view == View::Branches).clicked() {
                 self.view = View::Branches;
                 if self.branches.progress == Progress::Idle {
                     self.load_branches(ui.ctx());
@@ -1176,7 +1178,7 @@ impl Instance {
                 });
                 let status = &self.status;
                 let files = status.files(section);
-                TableBuilder::new(ui)
+                rows_table(ui)
                     .striped(true)
                     .sense(egui::Sense::click())
                     .max_scroll_height(share - 4.0 * ROW_HEIGHT)
@@ -1277,7 +1279,7 @@ impl Instance {
         let commit = ui
             .add_enabled(
                 ready,
-                theme::primary(label).min_size(egui::vec2(ui.available_width(), 28.0)),
+                theme::primary(label, ready).min_size(egui::vec2(ui.available_width(), 28.0)),
             )
             .on_disabled_hover_text("Stage files and write a summary to commit");
         if commit.clicked() {
@@ -1509,7 +1511,7 @@ impl Instance {
                         let commit = ui
                             .add_enabled(
                                 changed > 0,
-                                theme::primary(format!("Commit changes ({changed})"))
+                                theme::primary(format!("Commit changes ({changed})"), changed > 0)
                                     .min_size(egui::vec2(ui.available_width(), 28.0)),
                             )
                             .on_disabled_hover_text("No changes to commit");
@@ -1680,14 +1682,13 @@ impl Instance {
                 clicked = Some(index);
             }
         };
-        let mut table = TableBuilder::new(ui)
-            .striped(true)
-            .sense(egui::Sense::click());
+        let mut table = rows_table(ui).striped(true).sense(egui::Sense::click());
         if lanes > 0 {
             // Wide graphs scroll their lanes out of view rather than squeeze the message.
             table = table.column(Column::exact((lanes as f32 * LANE_WIDTH).min(240.0)).clip(true));
         }
-        let titles = ["Graph", "#", "Date", "Created by", "Message"];
+        // The graph's column is as wide as its lanes, too narrow for a title.
+        let titles = ["", "#", "Date", "Created by", "Message"];
         let table = table
             .column(Column::exact(60.0))
             .column(Column::exact(130.0))
@@ -1810,7 +1811,7 @@ impl Instance {
             title.on_hover_text("Click a file to see its changes");
         }
         ui.push_id("changes", |ui| {
-            TableBuilder::new(ui)
+            rows_table(ui)
                 .striped(true)
                 .sense(egui::Sense::click())
                 .column(Column::exact(80.0))
@@ -1943,7 +1944,7 @@ impl Instance {
         ui.separator();
         let mut clicked = None;
         let branches = &self.branches;
-        TableBuilder::new(ui)
+        rows_table(ui)
             .striped(true)
             .sense(egui::Sense::click())
             .column(Column::exact(20.0))
@@ -2138,7 +2139,7 @@ impl Instance {
         ui.separator();
         let mut clicked = None;
         let locks = &self.locks;
-        TableBuilder::new(ui)
+        rows_table(ui)
             .striped(true)
             .sense(egui::Sense::click())
             .column(Column::remainder())
@@ -2230,14 +2231,14 @@ impl Instance {
         let removed = ui.visuals().error_fg_color;
         let text_width = ((ui.available_width() - 2.0 * 44.0) / 2.0).max(80.0);
         let rows = &diff.rows;
-        TableBuilder::new(ui)
+        rows_table(ui)
             .striped(false)
             .column(Column::exact(40.0))
             .column(Column::exact(text_width).clip(true))
             .column(Column::exact(40.0))
             .column(Column::remainder().clip(true))
             .body(|body| {
-                body.rows(ROW_HEIGHT, rows.len(), |mut row| {
+                body.rows(LINE_HEIGHT, rows.len(), |mut row| {
                     let line = &rows[row.index()];
                     if matches!(line.kind, RowKind::Hunk | RowKind::Note) {
                         row.col(|_| {});
@@ -2293,7 +2294,7 @@ impl Instance {
         let idle = !self.status.is_running();
         let tree = &self.tree;
         let warn = ui.visuals().warn_fg_color;
-        TableBuilder::new(ui)
+        rows_table(ui)
             .striped(true)
             .sense(egui::Sense::click())
             .column(Column::exact(24.0))
@@ -2594,6 +2595,12 @@ impl Instance {
 
 /// Draws one row of the history's graph into its cell: the lines through the row, each in its
 /// lane's colour, and the revision's node.
+/// A table whose cells lay their widgets out in a row, centred on the row's height: by default a
+/// cell stacks them, so an indent or a second label falls out of a one-line row.
+fn rows_table(ui: &mut egui::Ui) -> TableBuilder<'_> {
+    TableBuilder::new(ui).cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+}
+
 /// A tab of the repository's views: its label, strong and underlined in the accent when active.
 fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let text = egui::RichText::new(label);
@@ -2626,7 +2633,13 @@ fn graph_cell(ui: &mut egui::Ui, graph: &GraphRow) {
     let mid = cell.top() + ROW_HEIGHT / 2.0;
     let x = |lane: usize| cell.left() + LANE_WIDTH * (lane as f32 + 0.5);
     let stroke = |lane: usize| egui::Stroke::new(1.5, COLOURS[lane % COLOURS.len()]);
-    let painter = ui.painter();
+    // The cell clips to its own rows, which would cut the lines at the gap.
+    let mut painter = ui.painter().clone();
+    let clip = ui.clip_rect();
+    painter.set_clip_rect(egui::Rect::from_x_y_ranges(
+        clip.x_range(),
+        clip.top() - gap..=clip.bottom() + gap,
+    ));
     for &(from, to) in &graph.upper {
         let lane = if from == graph.node { to } else { from };
         painter.line_segment(
@@ -2739,11 +2752,11 @@ fn text_lines(ui: &mut egui::Ui, text: &TextPreview) {
             ),
         );
     }
-    TableBuilder::new(ui)
+    rows_table(ui)
         .column(Column::exact(48.0))
         .column(Column::remainder().clip(true))
         .body(|body| {
-            body.rows(ROW_HEIGHT, text.line_count(), |mut row| {
+            body.rows(LINE_HEIGHT, text.line_count(), |mut row| {
                 let index = row.index();
                 row.col(|ui| {
                     ui.weak((index + 1).to_string());
