@@ -24,6 +24,8 @@ pub struct RevisionRow {
     /// When the revision was committed, in milliseconds since the Unix epoch.
     pub timestamp: Option<u64>,
     pub created_by: String,
+    /// The id of the branch the revision was committed on.
+    pub branch: String,
 }
 
 impl RevisionRow {
@@ -51,6 +53,8 @@ pub enum HistoryMessage {
     Message(String),
     Timestamp(u64),
     CreatedBy(String),
+    /// The id of the branch the revision reported last was committed on.
+    Branch(String),
     Change(ChangeRow),
     /// The call finished: `Err` carries the library's error message.
     Complete(Result<(), String>),
@@ -81,6 +85,7 @@ impl HistoryMessage {
                 (metadata::CREATED_BY, LoreMetadata::String(value)) => {
                     Some(Self::CreatedBy(value.as_str().to_owned()))
                 }
+                (metadata::BRANCH, LoreMetadata::Context(id)) => Some(Self::Branch(id.to_string())),
                 _ => None,
             },
             // A directory's entry repeats what its files say.
@@ -139,6 +144,7 @@ impl HistoryModel {
             (HistoryMessage::Message(text), Some(row)) => row.message = text,
             (HistoryMessage::Timestamp(time), Some(row)) => row.timestamp = Some(time),
             (HistoryMessage::CreatedBy(user), Some(row)) => row.created_by = user,
+            (HistoryMessage::Branch(id), Some(row)) => row.branch = id,
             (HistoryMessage::Complete(Ok(())), _) => {
                 self.graph = graph(&self.revisions);
                 self.progress = Progress::Done;
@@ -232,6 +238,39 @@ impl HistoryModel {
             .lines()
             .count()
             .clamp(1, EXPANDED_LINES)
+    }
+
+    /// The message shown for a merge committed without one, worded as the CLI words it:
+    /// `Merge <source> into <target>`. Each side is named by its branch, with `name` giving a
+    /// branch's name from its id, or by its revision where that isn't known. `None` for a
+    /// revision with a message or a single parent, or when neither branch is known.
+    pub fn merge_message(
+        &self,
+        index: usize,
+        name: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let row = self.revisions.get(index)?;
+        let [parent, merged] = row.parents.as_slice() else {
+            return None;
+        };
+        if !row.message.is_empty() {
+            return None;
+        }
+        let branch_of = |revision: &str| {
+            let row = self
+                .revisions
+                .iter()
+                .find(|row| row.revision == *revision)?;
+            name(&row.branch)
+        };
+        let target = branch_of(parent);
+        let source = branch_of(merged);
+        if target.is_none() && source.is_none() {
+            return None;
+        }
+        let source = source.unwrap_or_else(|| merged.clone());
+        let target = target.unwrap_or_else(|| parent.clone());
+        Some(format!("Merge {source} into {target}"))
     }
 }
 

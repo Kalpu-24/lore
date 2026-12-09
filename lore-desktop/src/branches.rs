@@ -11,6 +11,8 @@ use crate::status::Progress;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchRow {
     pub name: String,
+    /// The branch's id, which a revision's metadata names it by.
+    pub id: String,
     /// The server holds this branch, rather than the instance.
     pub remote: bool,
     pub current: bool,
@@ -33,6 +35,7 @@ impl BranchMessage {
         match event {
             LoreEvent::BranchListEntry(data) => Some(Self::Branch(BranchRow {
                 name: data.name.as_str().to_owned(),
+                id: data.id.to_string(),
                 remote: data.location == LoreBranchLocation::Remote,
                 current: data.is_current != 0,
                 // Every other branch records the branch points it was created from.
@@ -90,6 +93,12 @@ impl BranchModel {
             let name = row.name.as_str();
             (last.replace(name) != Some(name)).then_some(name)
         })
+    }
+
+    /// The name of the branch whose id is `id`, if it is listed.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        let row = self.rows.iter().find(|row| row.id == id)?;
+        Some(row.name.clone())
     }
 }
 

@@ -161,8 +161,10 @@ million-row lists, and one native binary. In build order, foundations first:
       lane that joins the main line at the branch point. Only one level is read: a branch merged
       into a merged branch keeps a lane that runs to the bottom. Checked by hand against a local
       `loreserver`: a feature branch of two revisions merged into main lays out in a second lane
-      that joins at the base. Seen there, not fixed: the merge revision's message reads empty
-      in the client's history, while the CLI shows it.
+      that joins at the base. A merge committed without a message reads as the CLI words it,
+      `Merge <source> into <target>`, each side named by the branch its parent was committed on
+      (from the revision's `branch` metadata and the branch list), or by its revision where that
+      branch isn't listed.
 - [x] Look and layout of Epic's client, read from its source: a dark theme on its colours (blue
       accent #0070E0, menus #383838 with a #4C4C4C border, subtle borders #333) and four-pixel
       spacing; a header with a breadcrumb back to the repositories, the branch switcher, Sync,

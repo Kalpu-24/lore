@@ -113,6 +113,44 @@ fn a_merged_branch_is_read_into_the_list_after_its_merge() {
     assert_eq!(model.graph[5].upper, [(0, 0), (1, 0)]);
 }
 
+#[test]
+fn a_merge_without_a_message_is_named_after_its_branches() {
+    let on = |row: RevisionRow, branch: &str| RevisionRow {
+        branch: branch.to_owned(),
+        ..row
+    };
+    let mut model = HistoryModel {
+        revisions: vec![
+            on(node("m", &["b", "f"]), "main-id"),
+            on(node("f", &["a"]), "audio-id"),
+            on(node("b", &["a"]), "main-id"),
+            on(node("a", &[]), "main-id"),
+        ],
+        ..Default::default()
+    };
+    let names = |id: &str| match id {
+        "main-id" => Some("main".to_owned()),
+        "audio-id" => Some("feature/audio".to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        model.merge_message(0, names).as_deref(),
+        Some("Merge feature/audio into main")
+    );
+    // A side whose branch isn't known is named by its revision.
+    assert_eq!(
+        model
+            .merge_message(0, |id| (id == "main-id").then(|| "main".to_owned()))
+            .as_deref(),
+        Some("Merge f into main")
+    );
+    // Neither side known, a single parent, or a message of its own: nothing to stand in.
+    assert_eq!(model.merge_message(0, |_| None), None);
+    assert_eq!(model.merge_message(1, names), None);
+    model.revisions[0].message = "Bring audio in".to_owned();
+    assert_eq!(model.merge_message(0, names), None);
+}
+
 fn change(path: &str) -> HistoryMessage {
     HistoryMessage::Change(ChangeRow {
         path: path.to_owned(),
@@ -133,6 +171,7 @@ fn metadata_belongs_to_the_revision_reported_before_it() {
     model.apply(HistoryMessage::Timestamp(1_700_000_000_000));
     model.apply(revision(1));
     model.apply(HistoryMessage::CreatedBy("ada".to_owned()));
+    model.apply(HistoryMessage::Branch("main-id".to_owned()));
     model.apply(HistoryMessage::Complete(Ok(())));
 
     assert_eq!(model.progress, Progress::Done);
@@ -144,6 +183,8 @@ fn metadata_belongs_to_the_revision_reported_before_it() {
     assert_eq!(newer.timestamp, Some(1_700_000_000_000));
     assert!(newer.created_by.is_empty());
     assert_eq!(older.created_by, "ada");
+    assert_eq!(older.branch, "main-id");
+    assert!(newer.branch.is_empty());
     assert!(older.message.is_empty());
     assert_eq!(older.summary(), "");
 }

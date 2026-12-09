@@ -13,6 +13,7 @@ use lore_desktop::status::Progress;
 fn branch(name: &str, remote: bool, current: bool) -> BranchMessage {
     BranchMessage::Branch(BranchRow {
         name: name.to_owned(),
+        id: String::new(),
         remote,
         current,
         default: false,

@@ -1628,6 +1628,7 @@ impl Instance {
         let mut toggled = None;
         let history = &self.history;
         let user = self.status.user.as_ref();
+        let branch_name = |id: &str| self.branches.name_of(id);
         let lanes = history
             .graph
             .iter()
@@ -1674,6 +1675,8 @@ impl Instance {
                             ui.label(line);
                         }
                     });
+                } else if let Some(merge) = history.merge_message(index, branch_name) {
+                    ui.weak(merge);
                 } else {
                     ui.label(revision.summary());
                 }
@@ -1787,11 +1790,20 @@ impl Instance {
         for parent in &revision.parents {
             ui.weak(format!("Parent {parent}"));
         }
+        let merge = self.history.selected.and_then(|index| {
+            self.history
+                .merge_message(index, |id| self.branches.name_of(id))
+        });
         egui::ScrollArea::vertical()
             .id_salt("message")
             .max_height(80.0)
-            .show(ui, |ui| {
-                ui.label(&revision.message);
+            .show(ui, |ui| match &merge {
+                Some(merge) => {
+                    ui.weak(merge);
+                }
+                None => {
+                    ui.label(&revision.message);
+                }
             });
         ui.separator();
         match &self.history.changes_progress {
