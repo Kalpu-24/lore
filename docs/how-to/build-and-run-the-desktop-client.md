@@ -55,7 +55,7 @@ instance to open.
 
 ## Result
 
-The client opens on the instance in its **File browser**, with its branch and its remote state in
+The client opens on the instance in its **Files** view, with its branch and its remote state in
 the header and its changed files marked in the tree.
 
 ## See also

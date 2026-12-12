@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::sync::Arc;
+
 use lore::interface::LoreFileAction;
 use lore_base::test_util::TempDir;
 use lore_desktop::files::FileTree;
@@ -8,7 +10,10 @@ use lore_desktop::files::PREVIEW_CAP;
 use lore_desktop::files::Preview;
 use lore_desktop::files::Staged;
 use lore_desktop::files::TextPreview;
+use lore_desktop::files::TreeMode;
 use lore_desktop::files::add_ignore_rule;
+use lore_desktop::files::find_files;
+use lore_desktop::files::name_matches;
 use lore_desktop::files::read_preview;
 use lore_desktop::status::FileRow;
 use lore_desktop::status::Section;
@@ -131,7 +136,7 @@ fn changed_files_only_hides_the_rest_of_the_working_tree() {
     let mut tree = FileTree::default();
     tree.open(dir.path().to_str().unwrap());
     tree.toggle("a");
-    tree.set_modified_only(true);
+    tree.set_mode(TreeMode::Changed);
     tree.set_changes(&changes());
     assert_eq!(
         rows(&tree),
@@ -143,8 +148,69 @@ fn changed_files_only_hides_the_rest_of_the_working_tree() {
             row(0, "c", "●"),
         ]
     );
-    tree.set_modified_only(false);
+    tree.set_mode(TreeMode::All);
     assert_eq!(rows(&tree).len(), 8);
+}
+
+/// The paths of the rows shown.
+fn shown(tree: &FileTree) -> Vec<&str> {
+    tree.rows.iter().map(|row| row.path.as_str()).collect()
+}
+
+#[test]
+fn a_list_shows_every_changed_file_by_its_whole_path() {
+    let mut tree = tree_of(&changes());
+    tree.set_mode(TreeMode::List);
+    assert_eq!(
+        shown(&tree),
+        [
+            "a/gone.txt",
+            "a/old",
+            "a/old/x.txt",
+            "a/one.txt",
+            "c/d",
+            "c/d/new.txt"
+        ]
+    );
+}
+
+#[test]
+fn a_search_finds_changed_files_at_once_and_the_rest_from_disk() {
+    let dir = working_tree();
+    let mut tree = FileTree::default();
+    tree.open(dir.path().to_str().unwrap());
+    tree.set_changes(&changes());
+    tree.set_search("o*.TXT");
+    assert_eq!(shown(&tree), ["a/gone.txt", "a/one.txt"]);
+
+    let owner = Arc::new(());
+    let mut found = find_files(dir.path(), "o*.TXT", &Arc::downgrade(&owner));
+    found.sort();
+    // Lore's own data is never searched.
+    assert_eq!(found, ["a/one.txt", "a/two.txt", "top.txt"]);
+    tree.set_found(found);
+    assert_eq!(
+        shown(&tree),
+        ["a/gone.txt", "a/one.txt", "a/two.txt", "top.txt"]
+    );
+    // The other modes keep to the changed files.
+    tree.set_mode(TreeMode::Changed);
+    assert_eq!(shown(&tree), ["a/gone.txt", "a/one.txt"]);
+
+    // A search no one waits for any more stops.
+    let wanted = Arc::downgrade(&owner);
+    drop(owner);
+    assert!(find_files(dir.path(), "txt", &wanted).is_empty());
+}
+
+#[test]
+fn a_search_reads_names_and_whole_paths_only_with_a_slash() {
+    assert!(name_matches("Maps/Level1.umap", "level"));
+    assert!(name_matches("Maps/Level1.umap", "*.umap"));
+    assert!(name_matches("Maps/Level1.umap", ""));
+    assert!(!name_matches("Maps/Level1.umap", "maps*level"));
+    assert!(name_matches("Maps/Level1.umap", "maps/*1"));
+    assert!(!name_matches("Maps/Level1.umap", "umap*level"));
 }
 
 #[test]
@@ -166,7 +232,7 @@ fn a_file_listed_twice_keeps_its_conflict() {
         [Section::Unstaged, Section::Unmerged],
     ] {
         let mut tree = FileTree::default();
-        tree.set_modified_only(true);
+        tree.set_mode(TreeMode::Changed);
         tree.set_changes(&sections.map(|section| change("f.txt", LoreFileAction::Keep, section)));
         assert_eq!(rows(&tree), [row(0, "f.txt", "!")]);
     }
@@ -241,7 +307,7 @@ fn a_long_text_file_is_cut_at_the_cap_on_a_character_boundary() {
 /// A tree marked with `changes` alone, read from no disk.
 fn tree_of(changes: &[FileRow]) -> FileTree {
     let mut tree = FileTree::default();
-    tree.set_modified_only(true);
+    tree.set_mode(TreeMode::Changed);
     tree.set_changes(changes);
     tree
 }

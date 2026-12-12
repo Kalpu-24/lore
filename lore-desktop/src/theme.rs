@@ -204,6 +204,96 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response
     response.on_hover_text(label)
 }
 
+/// An [`icon_button`] for one of a few choices, filled while it is the `chosen` one.
+pub fn icon_toggle(ui: &mut egui::Ui, icon: Icon, label: &str, chosen: bool) -> egui::Response {
+    let size = egui::vec2(32.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, chosen, label)
+    });
+    let lit = response.hovered() || response.has_focus();
+    let (fill, outline, colour) = match (chosen, lit) {
+        (true, _) => (ACCENT.gamma_multiply(0.3), ACCENT, ACCENT_TEXT),
+        (false, true) => (HOVER, OUTLINE, TEXT),
+        (false, false) => (FIELD, OUTLINE, TEXT_WEAK),
+    };
+    let stroke = Stroke::new(1.0, outline);
+    let painter = ui.painter();
+    painter.rect(rect, RADIUS, fill, stroke, egui::StrokeKind::Inside);
+    let place = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(icon::SIZE));
+    icon.paint(painter, place, colour);
+    response.on_hover_text(label)
+}
+
+/// A one-line field of this size to search with, with its icon at its start.
+pub fn search_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    size: egui::Vec2,
+) -> egui::Response {
+    let response = ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .align(egui::Align2::LEFT_CENTER)
+            .margin(egui::Margin {
+                left: 36,
+                right: 10,
+                top: 4,
+                bottom: 4,
+            })
+            .min_size(egui::vec2(0.0, size.y))
+            .desired_width(size.x),
+    );
+    let place = response.rect.left_center() + egui::vec2(21.0, 0.0);
+    let place = egui::Rect::from_center_size(place, egui::Vec2::splat(14.0));
+    Icon::Search.paint(ui.painter(), place, TEXT_WEAK);
+    response
+}
+
+/// The width of a [`rail_item`].
+pub const RAIL_WIDTH: f32 = 64.0;
+
+/// A page in the column of pages beside a repository: its icon over its label, filled while it is
+/// the `active` one, with how many items wait on it.
+pub fn rail_item(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    waiting: usize,
+    active: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(RAIL_WIDTH, 50.0), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, enabled, active, label));
+    let lit = response.hovered() || response.has_focus();
+    let colour = match (active, lit) {
+        (true, _) => ACCENT_TEXT,
+        (false, true) => TEXT,
+        (false, false) => TEXT_WEAK,
+    };
+    let painter = ui.painter();
+    if active || lit {
+        painter.rect_filled(rect, RADIUS, HOVER);
+    }
+    let centre = egui::pos2(rect.center().x, rect.top() + 17.0);
+    let square = egui::Rect::from_center_size(centre, egui::Vec2::splat(17.0));
+    icon.paint(painter, square, colour);
+    let font = semibold_font(11.0);
+    let place = egui::pos2(rect.center().x, rect.bottom() - 13.0);
+    painter.text(place, egui::Align2::CENTER_CENTER, label, font, colour);
+    if waiting > 0 {
+        let text = painter.layout_no_wrap(waiting.to_string(), semibold_font(9.5), Color32::WHITE);
+        let size = egui::vec2((text.size().x + 7.0).max(14.0), 14.0);
+        let place = egui::Rect::from_center_size(square.right_top() + egui::vec2(3.0, 1.0), size);
+        painter.rect_filled(place, size.y / 2.0, ACCENT);
+        painter.galley(place.center() - text.size() / 2.0, text, Color32::WHITE);
+    }
+    response
+}
+
 /// A dialog over the page, with room around its contents.
 pub fn modal(ctx: &egui::Context, id: &str) -> egui::Modal {
     egui::Modal::new(egui::Id::unique(id))
@@ -235,11 +325,10 @@ pub fn nav_bar<R>(ui: &mut egui::Ui, tabs: impl FnOnce(&mut egui::Ui) -> R) -> R
     row.inner
 }
 
-/// A tab of a [`nav_bar`]: an icon if it has one, its label, and how many items it holds. The
-/// active one is in the accent colour and underlined.
+/// A tab of a [`nav_bar`]: its label, and how many items it holds. The active one is in the
+/// accent colour and underlined.
 pub fn nav_tab(
     ui: &mut egui::Ui,
-    icon: Option<Icon>,
     label: &str,
     count: Option<usize>,
     active: bool,
@@ -252,9 +341,8 @@ pub fn nav_tab(
         let font = TextStyle::Small.resolve(ui.style());
         painter.layout_no_wrap(count.to_string(), font, Color32::PLACEHOLDER)
     });
-    let width = label_galley.size().x
-        + icon.map_or(0.0, |_| icon::SIZE + GAP)
-        + count.as_ref().map_or(0.0, |count| pill_size(count).x + GAP);
+    let width =
+        label_galley.size().x + count.as_ref().map_or(0.0, |count| pill_size(count).x + GAP);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, TAB_HEIGHT), egui::Sense::click());
     let enabled = ui.is_enabled();
@@ -268,12 +356,6 @@ pub fn nav_tab(
     };
     let mut x = rect.left();
     let middle = rect.center().y;
-    if let Some(icon) = icon {
-        let place = egui::pos2(x + icon::SIZE / 2.0, middle);
-        let square = egui::Rect::from_center_size(place, egui::Vec2::splat(icon::SIZE));
-        icon.paint(&painter, square, colour);
-        x += icon::SIZE + GAP;
-    }
     let place = egui::pos2(x, middle - label_galley.size().y / 2.0);
     x += label_galley.size().x + GAP;
     painter.galley(place, label_galley, colour);

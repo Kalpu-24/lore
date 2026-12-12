@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! One repository instance's tab: its status, changes, sync and account.
 
+use std::sync::Arc;
 use std::sync::mpsc;
 
 use eframe::egui;
@@ -40,14 +41,18 @@ use crate::files::PREVIEW_CAP;
 use crate::files::Preview;
 use crate::files::Staged;
 use crate::files::TextPreview;
+use crate::files::TreeMode;
 use crate::files::add_ignore_rule;
+use crate::files::find_files;
 use crate::files::read_preview;
 use crate::history::EXPANDED_LINES;
 use crate::history::GraphRow;
 use crate::history::HistoryMessage;
 use crate::history::HistoryModel;
+use crate::history::short;
 use crate::home::HomeAction;
 use crate::home::HomeState;
+use crate::home::remote_state;
 use crate::icon::Icon;
 use crate::library::Library;
 use crate::library::folder_name;
@@ -65,7 +70,7 @@ use crate::status::action_label;
 use crate::theme;
 use crate::theme::ADDED;
 use crate::theme::icon_button;
-use crate::theme::nav_tab;
+use crate::theme::rail_item;
 use crate::theme::tag_label;
 use crate::worker::Change;
 use crate::worker::StatusRequest;
@@ -79,8 +84,14 @@ use crate::worker::spawn_status;
 const ROW_HEIGHT: f32 = 26.0;
 const LINE_HEIGHT: f32 = 18.0;
 
-/// The most characters a commit summary takes, so it fits one line of a revision list.
-const SUMMARY_LIMIT: usize = 72;
+/// The space between a sidebar's edge and what it holds.
+const SIDE_MARGIN: f32 = 12.0;
+
+/// The height of the controls in the header.
+const TOOL_HEIGHT: f32 = 32.0;
+
+/// How many commits are listed while no file is selected.
+const LATEST_COMMITS: u32 = 20;
 
 /// The width of one lane of the history's graph.
 const LANE_WIDTH: f32 = 12.0;
@@ -99,10 +110,8 @@ pub struct Instance {
     status: StatusModel,
     /// Messages of the running call, sent from the library's threads.
     messages: Option<mpsc::Receiver<StatusMessage>>,
-    /// The commit message's first line.
-    commit_summary: String,
-    /// The commit message's body, after a blank line.
-    commit_description: String,
+    /// The message typed for the next commit.
+    commit_message: String,
     /// The running call commits: its message is cleared once the commit succeeds.
     committing: bool,
     /// The running call moves the branch or changes which one is current, so the history and
@@ -113,7 +122,16 @@ pub struct Instance {
     /// A change that discards work, waiting for the user to confirm it.
     pending_confirm: Option<Change>,
     view: View,
+    /// Where the sidebar ended when last drawn, for the branch switcher to end there too.
+    sidebar_end: f32,
+    /// The last commits of the current branch, shown while no file is selected, and the revision
+    /// they were read at.
+    latest: HistoryModel,
+    latest_at: Option<String>,
+    latest_messages: Option<mpsc::Receiver<HistoryMessage>>,
     history: HistoryModel,
+    /// The revision to select once the history has been read.
+    open_revision: Option<String>,
     /// The branch whose history is shown; empty for the current branch.
     history_branch: String,
     /// Messages of the running history call.
@@ -155,11 +173,15 @@ pub struct Instance {
     /// The path last given to `newly_read`.
     recorded: Option<String>,
     tree: FileTree,
+    /// What the tree is searched for, and the files the running search of the disk finds. The
+    /// search stops once its `Arc` is dropped.
+    search: String,
+    searching: Option<(Arc<()>, mpsc::Receiver<Vec<String>>)>,
     /// The preview of the file selected in the tree.
     preview: Option<Preview>,
     /// A Markdown preview shows its source rather than the rendered text.
     markdown_source: bool,
-    /// The conflicted file open in the Changes view's editor.
+    /// The conflicted file open in the Conflicts view's editor.
     conflict: Option<ConflictEditor>,
     /// The files the resolve waiting for confirmation covers that still hold conflict markers.
     still_marked: Vec<String>,
@@ -180,11 +202,12 @@ impl Drop for Instance {
 /// The view a tab shows below its toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
-    Changes,
     Files,
     History,
     Branches,
     Locks,
+    /// The files a merge left in conflict.
+    Conflicts,
 }
 
 impl Instance {
@@ -192,14 +215,18 @@ impl Instance {
         Self {
             status: StatusModel::default(),
             messages: None,
-            commit_summary: String::new(),
-            commit_description: String::new(),
+            commit_message: String::new(),
             committing: false,
             moves_branch: false,
             changes_locks: false,
             pending_confirm: None,
             view: View::Files,
+            sidebar_end: 340.0,
+            latest: HistoryModel::default(),
+            latest_at: None,
+            latest_messages: None,
             history: HistoryModel::default(),
+            open_revision: None,
             history_branch: String::new(),
             history_messages: None,
             merged_queue: Vec::new(),
@@ -226,6 +253,8 @@ impl Instance {
             newly_read: None,
             recorded: None,
             tree: FileTree::default(),
+            search: String::new(),
+            searching: None,
             preview: None,
             markdown_source: false,
             conflict: None,
@@ -250,6 +279,11 @@ impl Instance {
         self.conflict = None;
         self.preview = None;
         self.tree = FileTree::default();
+        self.search.clear();
+        self.searching = None;
+        self.latest = HistoryModel::default();
+        self.latest_at = None;
+        self.latest_messages = None;
         self.history = HistoryModel::default();
         self.history_messages = None;
         self.changes_messages = None;
@@ -508,6 +542,67 @@ impl Instance {
         }
     }
 
+    /// Reads the last commits of the current branch, unless they were read at its current
+    /// revision.
+    fn load_latest(&mut self, ctx: &egui::Context) {
+        let revision = self.status.revision.as_ref();
+        let revision = revision.map(|revision| revision.revision.clone());
+        if self.latest_at == revision {
+            return;
+        }
+        let (sink, receiver) = repainting_channel(ctx);
+        let args = LoreRevisionHistoryArgs {
+            length: LATEST_COMMITS,
+            ..Default::default()
+        };
+        let spawned = spawn_read(
+            self.path(),
+            args.into(),
+            HistoryMessage::from_event,
+            |error| HistoryMessage::Complete(Err(error)),
+            sink,
+        );
+        // A read that cannot start leaves the list empty until the next status.
+        if spawned.is_ok() {
+            self.latest_at = revision;
+            self.latest.start();
+            self.latest_messages = Some(receiver);
+        }
+    }
+
+    /// Shows the revision of this hash in the Revisions view, reading the current branch's
+    /// history first where what was read doesn't hold it.
+    fn show_revision(&mut self, ctx: &egui::Context, revision: String) {
+        self.view = View::History;
+        let listed = self.history.revisions.iter();
+        if let Some(index) = listed.map(|row| &row.revision).position(|r| *r == revision) {
+            self.select_revision(ctx, index);
+        } else {
+            self.history_branch.clear();
+            self.open_revision = Some(revision);
+            self.load_history(ctx);
+        }
+    }
+
+    /// Searches the working tree for what is typed, dropping the search before.
+    fn search_files(&mut self, ctx: &egui::Context) {
+        self.tree.set_search(&self.search);
+        self.searching = None;
+        let search = self.search.trim().to_owned();
+        if search.is_empty() {
+            return;
+        }
+        let (sink, receiver) = repainting_channel(ctx);
+        let owner = Arc::new(());
+        let wanted = Arc::downgrade(&owner);
+        let root = self.tree.root().to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("lore-desktop-search".into())
+            .spawn(move || sink(find_files(&root, &search, &wanted)));
+        // Without a thread the search still covers the changed files.
+        self.searching = spawned.ok().map(|_| (owner, receiver));
+    }
+
     /// Reads the revisions of the next branch merged into the history, from the merge's other
     /// parent down to its branch point, for the graph to show beside its own line.
     fn read_next_merged(&mut self, ctx: &egui::Context) {
@@ -633,8 +728,7 @@ impl Instance {
                 moved = self.moves_branch;
                 locked = self.changes_locks;
                 if self.committing {
-                    self.commit_summary.clear();
-                    self.commit_description.clear();
+                    self.commit_message.clear();
                 }
             }
             read |= message == StatusMessage::Complete(Ok(()));
@@ -665,6 +759,11 @@ impl Instance {
             if self.view == View::Files {
                 self.reread_selected(ctx);
             }
+            if self.view == View::Conflicts && self.status.files(Section::Unmerged).is_empty() {
+                // With every conflict resolved, the merge waits to be committed.
+                self.view = View::Files;
+            }
+            self.load_latest(ctx);
             // The toolbar's branch switcher lists them.
             if self.branches.progress == Progress::Idle {
                 self.load_branches(ctx);
@@ -698,6 +797,20 @@ impl Instance {
             self.merged_queue = self.history.merged_parents();
             self.merged_queue.truncate(MERGED_BRANCHES);
             self.read_next_merged(ctx);
+            let open = self.open_revision.take();
+            let mut listed = self.history.revisions.iter();
+            if let Some(index) = open.and_then(|open| listed.position(|r| r.revision == open)) {
+                self.select_revision(ctx, index);
+            }
+        }
+        drain(&mut self.latest_messages, |message| {
+            self.latest.apply(message);
+        });
+        if let Some((_, receiver)) = &self.searching
+            && let Ok(found) = receiver.try_recv()
+        {
+            self.searching = None;
+            self.tree.set_found(found);
         }
         let read = &mut self.merged_read;
         if drain(&mut self.merged_messages, |message| read.apply(message)) {
@@ -773,26 +886,34 @@ impl Instance {
         }
     }
 
-    /// The repository's header: the way back to the repositories, the repository's name and
-    /// state, and from the right the settings menu, Push, Sync and the branch switcher; then the
-    /// tabs of its views.
+    /// The repository's header: the way back to the repositories, the branch switcher over the
+    /// sidebar, the repository's state, and from the right the menu, Push and Sync.
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let idle = !self.status.is_running() && !self.path().is_empty();
         let local_only = self.status.local_only();
         let mut change = None;
         let mut refresh = None;
         ui.horizontal(|ui| {
-            if icon_button(ui, Icon::Back, "Back to the repositories").clicked() {
+            ui.spacing_mut().interact_size.y = TOOL_HEIGHT;
+            let home = egui::vec2(theme::RAIL_WIDTH, TOOL_HEIGHT);
+            let home = ui.allocate_ui_with_layout(
+                home,
+                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| icon_button(ui, Icon::Home, "All repositories").clicked(),
+            );
+            if home.inner {
                 self.unsubscribe();
                 self.opened = false;
                 self.home.reread();
                 return;
             }
-            ui.label(theme::semibold(self.title(), 17.0));
-            ui.add_space(6.0);
+            if let Some(name) = self.branch_switcher(ui, idle) {
+                change = Some(Change::Switch(name));
+            }
+            ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let settings = icon_button(ui, Icon::Settings, "Settings");
-                egui::Popup::menu(&settings).show(|ui| {
+                let menu = icon_button(ui, Icon::More, "More");
+                egui::Popup::menu(&menu).show(|ui| {
                     self.settings_menu(ui, idle, local_only, &mut change, &mut refresh);
                 });
                 let push = egui::Button::new((Icon::Up.atom(), "Push"));
@@ -804,7 +925,7 @@ impl Instance {
                 {
                     change = Some(Change::Push);
                 }
-                let sync = egui::Button::new((Icon::Refresh.atom(), "Sync"));
+                let sync = egui::Button::new((Icon::Down.atom(), "Sync"));
                 if ui
                     .add_enabled(idle, sync)
                     .on_hover_text(
@@ -813,9 +934,6 @@ impl Instance {
                     .clicked()
                 {
                     change = Some(Change::Sync(String::new()));
-                }
-                if let Some(name) = self.branch_switcher(ui, idle) {
-                    change = Some(Change::Switch(name));
                 }
                 if self.custom_view {
                     let view = egui::Button::new((Icon::Eye.atom(), "Custom view"));
@@ -827,44 +945,14 @@ impl Instance {
                     }
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    self.summary(ui);
+                    self.state(ui);
                 });
             });
-        });
-        ui.add_space(4.0);
-        theme::nav_bar(ui, |ui| {
-            let browsing = matches!(self.view, View::Files | View::Changes);
-            let files = nav_tab(ui, Some(Icon::Folder), "File browser", None, browsing);
-            if files.clicked() && self.view != View::Files {
-                self.view = View::Files;
-                self.reread_selected(ui.ctx());
-            }
-            let history = self.view == View::History;
-            if nav_tab(ui, Some(Icon::Revision), "Revisions", None, history).clicked() {
-                self.view = View::History;
-                if self.history.progress == Progress::Idle {
-                    self.load_history(ui.ctx());
-                }
-            }
-            let branches = self.view == View::Branches;
-            if nav_tab(ui, Some(Icon::Branch), "Branches", None, branches).clicked() {
-                self.view = View::Branches;
-                if self.branches.progress == Progress::Idle {
-                    self.load_branches(ui.ctx());
-                }
-            }
-            let locks = self.view == View::Locks;
-            if nav_tab(ui, Some(Icon::Lock), "Locks", None, locks).clicked() {
-                self.view = View::Locks;
-                if self.locks.progress == Progress::Idle {
-                    self.load_locks(ui.ctx());
-                }
-            }
         });
         if let Some(scan) = refresh {
             self.run(ui.ctx(), scan, Change::None);
             match self.view {
-                View::Changes | View::Files => {}
+                View::Files | View::Conflicts => {}
                 View::History => self.load_history(ui.ctx()),
                 View::Branches => self.load_branches(ui.ctx()),
                 View::Locks => self.load_locks(ui.ctx()),
@@ -872,6 +960,39 @@ impl Instance {
         }
         if let Some(change) = change {
             self.run(ui.ctx(), false, change);
+        }
+    }
+
+    /// The repository's views, one under the other. Conflicts is among them only while a merge
+    /// left some.
+    fn rail(&mut self, ui: &mut egui::Ui) {
+        let conflicts = self.status.files(Section::Unmerged).len();
+        for (view, icon, label, waiting) in [
+            (View::Files, Icon::Folder, "Files", 0),
+            (View::History, Icon::Revision, "Revisions", 0),
+            (View::Branches, Icon::Branch, "Branches", 0),
+            (View::Locks, Icon::Lock, "Locks", 0),
+            (View::Conflicts, Icon::Warning, "Conflicts", conflicts),
+        ] {
+            let active = self.view == view;
+            if view == View::Conflicts && conflicts == 0 && !active {
+                continue;
+            }
+            if !rail_item(ui, icon, label, waiting, active).clicked() || active {
+                continue;
+            }
+            self.view = view;
+            match view {
+                View::Files => self.reread_selected(ui.ctx()),
+                View::History if self.history.progress == Progress::Idle => {
+                    self.load_history(ui.ctx());
+                }
+                View::Branches if self.branches.progress == Progress::Idle => {
+                    self.load_branches(ui.ctx());
+                }
+                View::Locks if self.locks.progress == Progress::Idle => self.load_locks(ui.ctx()),
+                _ => {}
+            }
         }
     }
 
@@ -945,58 +1066,69 @@ impl Instance {
         self.view_rules = Some(std::fs::read_to_string(view).unwrap_or_default());
     }
 
-    /// The instance's state in one line beside its name: the revision, where it stands against
-    /// the remote, when it was read, and the running call's progress or the last one's error.
-    fn summary(&mut self, ui: &mut egui::Ui) {
+    /// The instance's state on two lines: where it stands against its remote, over its revision
+    /// and when it was read; or the running call's progress, or the last one's error.
+    fn state(&mut self, ui: &mut egui::Ui) {
+        let mut hover = String::new();
+        let mut detail = String::new();
         if let Some(revision) = &self.status.revision {
-            ui.weak(format!("revision {}", revision.revision_number))
-                .on_hover_text(&revision.revision);
-            ui.weak("·");
-            ui.weak(revision.remote.label());
+            detail = format!("revision {}", revision.revision_number);
+            hover = format!("{}\n{}", revision.remote.label(), revision.revision);
         }
         if let Some(updated) = self.updated {
-            if self.status.revision.is_some() {
-                ui.weak("·");
-            }
-            let updated = format!("updated {}", updated.format("%H:%M:%S"));
+            detail.push_str(&format!(" · updated {}", updated.format("%H:%M:%S")));
             match &self.live.live {
                 Live::On => {
-                    ui.weak(format!("{updated} · live"))
-                        .on_hover_text("Refreshes when someone pushes, branches or locks");
+                    detail.push_str(" · live");
+                    hover.push_str("\nRefreshes when someone pushes, branches or locks");
                 }
-                Live::Unavailable(reason) => {
-                    ui.weak(updated).on_hover_text(format!(
-                        "No live updates, so it refreshes when the window gains focus: {reason}"
-                    ));
-                }
-                Live::Off | Live::Subscribing => {
-                    ui.weak(updated);
-                }
+                Live::Unavailable(reason) => hover.push_str(&format!(
+                    "\nNo live updates, so it refreshes when the window gains focus: {reason}"
+                )),
+                Live::Off | Live::Subscribing => {}
             }
         }
-        match &self.status.progress {
+        let mut fraction = None;
+        let (icon, title) = match &self.status.progress {
             // The library has no way to cancel a call, so a running one shows only its progress.
             Progress::Running => {
-                let label = self
-                    .status
-                    .note
-                    .as_ref()
-                    .map_or("Working…", |note| note.0.as_str());
-                if let Some(fraction) = self.status.note.as_ref().and_then(|note| note.1) {
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .text(label)
-                            .desired_width(220.0),
-                    );
-                } else {
-                    ui.spinner();
-                    ui.weak(label);
-                }
+                let note = self.status.note.as_ref();
+                fraction = note.and_then(|note| note.1);
+                let standing = remote_state(&self.status).map_or("Working…", |state| state.1);
+                (None, note.map_or(standing, |note| &note.0).to_owned())
             }
             Progress::Failed(message) => {
-                ui.colored_label(ui.visuals().error_fg_color, message);
+                hover.clone_from(message);
+                // The first line names what failed; the rest is on hover.
+                detail = message.lines().next().unwrap_or("").to_owned();
+                let icon = (Icon::Warning, theme::ERROR);
+                (Some(icon), "The last action failed".to_owned())
             }
-            Progress::Idle | Progress::Done => {}
+            Progress::Idle | Progress::Done => match remote_state(&self.status) {
+                Some((icon, title, colour)) => (Some((icon, colour)), title.to_owned()),
+                None => return,
+            },
+        };
+        match icon {
+            Some((icon, colour)) => icon.show(ui, 18.0, colour),
+            None => ui.add(egui::Spinner::new().size(18.0)),
+        };
+        ui.add_space(2.0);
+        let lines = ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.add(egui::Label::new(theme::semibold(title, 12.5)).truncate());
+            if let Some(fraction) = fraction {
+                let width = ui.available_width().min(220.0);
+                let bar = egui::ProgressBar::new(fraction).desired_height(6.0);
+                ui.add(bar.desired_width(width));
+            } else {
+                let detail = egui::RichText::new(detail).small().weak();
+                ui.add(egui::Label::new(detail).truncate());
+            }
+        });
+        if !hover.is_empty() {
+            lines.response.on_hover_text(hover);
         }
     }
 
@@ -1010,311 +1142,322 @@ impl Instance {
         else {
             return;
         };
-        let warn = ui.visuals().warn_fg_color;
-        egui::Frame::new()
-            .fill(warn.gamma_multiply(0.15))
-            .inner_margin(egui::Margin::symmetric(16, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        warn,
-                        format!("Merge in progress, incoming {}.", short(&incoming)),
-                    );
-                    ui.label("Resolve the conflicts, then commit to finish the merge.");
-                    let abort = ui
-                        .add_enabled(!self.status.is_running(), egui::Button::new("Abort merge…"))
-                        .on_hover_text("Discard the merge and return to the current revision");
-                    if abort.clicked() {
-                        self.pending_confirm = Some(Change::AbortMerge);
-                    }
-                });
+        ui.horizontal(|ui| {
+            Icon::Warning.show(ui, 16.0, theme::WARNING);
+            let hint = if self.status.files(Section::Unmerged).is_empty() {
+                "Merge in progress. Commit to finish it."
+            } else {
+                "Merge in progress. Resolve the conflicts, then commit to finish it."
+            };
+            ui.label(hint)
+                .on_hover_text(format!("Incoming revision {incoming}"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let abort = ui
+                    .add_enabled(!self.status.is_running(), egui::Button::new("Abort merge…"))
+                    .on_hover_text("Discard the merge and return to the current revision");
+                if abort.clicked() {
+                    self.pending_confirm = Some(Change::AbortMerge);
+                }
             });
+        });
     }
 
-    /// The buttons over a section's table, and the change the one clicked asks for. With no row
-    /// selected, Stage and Unstage cover the whole instance.
-    fn section_actions(&mut self, ui: &mut egui::Ui, section: Section) -> Option<Change> {
-        let idle = !self.status.is_running();
-        let selected = self.status.selected_paths(section);
-        let scope = |paths: &[String]| match paths.len() {
-            0 => "all".to_owned(),
-            n => format!("{n} selected"),
-        };
-        let all_or_selected = || match selected.is_empty() {
-            true => vec![String::new()],
-            false => selected.clone(),
-        };
-        match section {
-            Section::Unstaged => {
-                if ui
-                    .add_enabled(
-                        idle,
-                        egui::Button::new(format!("Stage {}", scope(&selected))),
-                    )
-                    .clicked()
-                {
-                    return Some(Change::Stage(all_or_selected()));
-                }
-                let revert = ui
-                    .add_enabled(
-                        idle,
-                        egui::Button::new(format!("Revert {}…", scope(&selected))),
-                    )
-                    .on_hover_text("Discard these files' changes");
-                if revert.clicked() {
-                    let paths = if selected.is_empty() {
-                        self.status
-                            .files(Section::Unstaged)
-                            .iter()
-                            .map(|file| file.path.clone())
-                            .collect()
-                    } else {
-                        selected.clone()
-                    };
-                    self.pending_confirm = Some(Change::Revert(paths));
-                }
-            }
-            Section::Staged => {
-                if ui
-                    .add_enabled(
-                        idle,
-                        egui::Button::new(format!("Unstage {}", scope(&selected))),
-                    )
-                    .clicked()
-                {
-                    return Some(Change::Unstage(all_or_selected()));
-                }
-                let resolved: Vec<String> = self
-                    .status
-                    .files(Section::Staged)
-                    .iter()
-                    .filter(|file| file.resolved && selected.contains(&file.path))
-                    .map(|file| file.path.clone())
-                    .collect();
-                if !resolved.is_empty()
-                    && ui
-                        .add_enabled(
-                            idle,
-                            egui::Button::new(format!("Unresolve {}", resolved.len())),
-                        )
-                        .on_hover_text("Return the selected resolved files to conflict")
-                        .clicked()
-                {
-                    return Some(Change::Unresolve(resolved));
-                }
-            }
-            Section::Unmerged => {
-                let conflicts = if selected.is_empty() {
-                    self.status
-                        .files(Section::Unmerged)
-                        .iter()
-                        .map(|file| file.path.clone())
-                        .collect()
-                } else {
-                    selected.clone()
-                };
-                if ui
-                    .add_enabled(
-                        idle,
-                        egui::Button::new(format!("Keep mine ({})", scope(&selected))),
-                    )
-                    .on_hover_text("Resolve by keeping the current branch's version")
-                    .clicked()
-                {
-                    return Some(Change::KeepMine(conflicts));
-                }
-                if ui
-                    .add_enabled(
-                        idle,
-                        egui::Button::new(format!("Keep theirs ({})", scope(&selected))),
-                    )
-                    .on_hover_text("Resolve by taking the incoming branch's version")
-                    .clicked()
-                {
-                    return Some(Change::KeepTheirs(conflicts));
-                }
-                let resolve = ui
-                    .add_enabled(
-                        idle,
-                        egui::Button::new(format!("Mark resolved ({})", scope(&selected))),
-                    )
-                    .on_hover_text("Resolve with the files as they are in the working tree");
-                if resolve.clicked() {
-                    let root = std::path::Path::new(self.instance_path.trim());
-                    self.still_marked = marked_up(root, &conflicts);
-                    if self.still_marked.is_empty() {
-                        return Some(Change::Resolve(conflicts));
-                    }
-                    self.pending_confirm = Some(Change::Resolve(conflicts));
-                }
-            }
-        }
-        let lock = ui
-            .add_enabled(idle && !selected.is_empty(), egui::Button::new("Lock"))
-            .on_hover_text("Lock the selected files so no one else can change them on this branch");
-        if lock.clicked() {
-            return Some(Change::Lock(selected));
-        }
-        None
-    }
-
-    fn files(&mut self, ui: &mut egui::Ui) {
-        let sections: Vec<Section> = Section::ALL
-            .into_iter()
-            .filter(|section| !self.status.files(*section).is_empty())
-            .collect();
-        if sections.is_empty() {
-            if self.status.progress == Progress::Done {
-                ui.label("No changes.");
-            }
-            return;
-        }
-        // Each section gets an even share of the height, and its table draws only the rows in
-        // view, so a status of any size costs the same to draw.
-        let share = ui.available_height() / sections.len() as f32;
+    /// The strip over the files: ticking or clearing every change, how many are ticked to be
+    /// committed, and reverting the others.
+    fn changes_strip(&mut self, ui: &mut egui::Ui) {
+        let staged = self.status.files(Section::Staged).len();
+        let unstaged = self.status.files(Section::Unstaged).len();
+        let changed = self.status.changed();
         let idle = !self.status.is_running();
         let mut change = None;
-        let mut clicked = None;
-        let mut checked = None;
-        for section in sections {
-            ui.push_id(section.title(), |ui| {
-                let count = self.status.files(section).len();
-                ui.label(theme::semibold(
-                    format!("{} ({count})", section.title()),
-                    13.5,
-                ));
-                ui.horizontal_wrapped(|ui| {
-                    change = change.take().or(self.section_actions(ui, section));
+        sidebar_strip(ui, |ui| {
+            let mut all = staged > 0 && staged == changed;
+            let partly = staged > 0 && staged < changed;
+            let check = egui::Checkbox::without_text(&mut all).indeterminate(partly);
+            let check = ui
+                .add_enabled(idle && staged + unstaged > 0, check)
+                .on_hover_text("Tick or clear every changed file");
+            if check.changed() {
+                // An empty path is the whole instance.
+                let everything = vec![String::new()];
+                change = Some(if unstaged == 0 {
+                    Change::Unstage(everything)
+                } else {
+                    Change::Stage(everything)
                 });
-                let status = &self.status;
-                let files = status.files(section);
-                rows_table(ui)
-                    .striped(true)
-                    .sense(egui::Sense::click())
-                    .max_scroll_height(share - 4.0 * ROW_HEIGHT)
-                    .column(Column::exact(24.0))
-                    .column(Column::exact(64.0))
-                    .column(Column::remainder().clip(true))
-                    .body(|body| {
-                        body.rows(ROW_HEIGHT, files.len(), |mut row| {
-                            let index = row.index();
-                            let file = &files[index];
-                            row.set_selected(status.is_selected(section, index));
-                            row.col(|ui| {
-                                // A conflict leaves Unmerged by being resolved, not unstaged.
-                                let mut staged = section != Section::Unstaged;
-                                let check = ui
-                                    .add_enabled(
-                                        idle && section != Section::Unmerged,
-                                        egui::Checkbox::without_text(&mut staged),
-                                    )
-                                    .on_hover_text(if staged { "Unstage" } else { "Stage" });
-                                if check.changed() {
-                                    checked = Some((staged, file.path.clone()));
-                                }
-                            });
-                            row.col(|ui| {
-                                ui.label(action_label(file.action));
-                            });
-                            row.col(|ui| {
-                                let path = match &file.from_path {
-                                    Some(from) => format!("{from} → {}", file.path),
-                                    None => file.path.clone(),
-                                };
-                                ui.label(path).on_hover_text(format!("{} B", file.size));
-                            });
-                            if row.response().clicked() {
-                                clicked = Some((section, index));
-                            }
-                        });
-                    });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let revert = ui.add_enabled_ui(idle && unstaged > 0, |ui| {
+                    icon_button(ui, Icon::Undo, "Revert the files not ticked…")
+                });
+                if revert.inner.clicked() {
+                    let paths = self.status.paths(Section::Unstaged);
+                    self.pending_confirm = Some(Change::Revert(paths));
+                }
+                let (title, detail) = match (staged, changed) {
+                    (_, 0) => ("No changes".to_owned(), String::new()),
+                    (0, _) => ("Tick the files to commit".to_owned(), changes(changed)),
+                    _ => (format!("{staged} ticked to commit"), changes(changed)),
+                };
+                strip_text(ui, &title, &detail);
             });
+        });
+        if let Some(change) = change {
+            self.run(ui.ctx(), false, change);
         }
-        match checked {
-            Some((true, path)) => change = Some(Change::Stage(vec![path])),
-            Some((false, path)) => change = Some(Change::Unstage(vec![path])),
-            None => {
-                if let Some((section, index)) = clicked {
-                    self.status.toggle(section, index);
-                    // The content beside the list shows the file clicked: a conflict in the
-                    // editor, any other change as its diff.
-                    if self.status.is_selected(section, index) {
-                        let path = self.status.files(section)[index].path.clone();
-                        if section == Section::Unmerged {
-                            let root = std::path::Path::new(self.instance_path.trim());
-                            self.conflict = Some(ConflictEditor::open(root, &path));
-                        } else {
-                            self.conflict = None;
-                            self.open_diff(ui.ctx(), &path, "", "");
-                        }
-                    }
+    }
+
+    /// How the files are listed, scanning for changes, and the search for a name.
+    fn tree_tools(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (mode, icon, label) in [
+                (TreeMode::All, Icon::Tree, "All files"),
+                (TreeMode::Changed, Icon::TreeChanged, "Changed files"),
+                (TreeMode::List, Icon::List, "Changed files in one list"),
+            ] {
+                if theme::icon_toggle(ui, icon, label, self.tree.mode() == mode).clicked() {
+                    self.tree.set_mode(mode);
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let idle = !self.status.is_running();
+                let scan = ui.add_enabled_ui(idle, |ui| {
+                    icon_button(ui, Icon::Refresh, "Scan for changes made outside Lore")
+                });
+                if scan.inner.clicked() {
+                    self.run(ui.ctx(), true, Change::None);
+                }
+            });
+        });
+        let size = egui::vec2(ui.available_width(), 30.0);
+        let hint = "Search by name (* is a wildcard)";
+        if theme::search_field(ui, &mut self.search, hint, size).changed() {
+            self.search_files(ui.ctx());
+        }
+    }
+
+    /// The message of the next commit, and the button that commits the ticked files to the
+    /// current branch.
+    fn commit_box(&mut self, ui: &mut egui::Ui) {
+        ui.add(
+            egui::TextEdit::multiline(&mut self.commit_message)
+                .hint_text("Commit message")
+                .margin(egui::Margin::same(8))
+                .desired_rows(5)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+        let staged = !self.status.files(Section::Staged).is_empty();
+        let conflicts = !self.status.files(Section::Unmerged).is_empty();
+        let message = self.commit_message.trim().to_owned();
+        let ready = staged && !conflicts && !message.is_empty() && !self.status.is_running();
+        let label = match self.current_branch() {
+            "" => "Commit".to_owned(),
+            branch => format!("Commit to {branch}"),
+        };
+        let size = egui::vec2(ui.available_width(), 34.0);
+        let commit = ui
+            .vertical_centered(|ui| theme::primary(ui, (Icon::Check.atom(), label), ready, size))
+            .inner
+            .on_disabled_hover_text(if conflicts {
+                "Resolve the conflicts first"
+            } else {
+                "Tick files and write a message to commit"
+            });
+        if commit.clicked() {
+            self.run(ui.ctx(), false, Change::Commit(message));
+        }
+    }
+
+    /// The files a merge left in conflict, with settling them all at once; a click opens one in
+    /// the editor.
+    fn conflict_list(&mut self, ui: &mut egui::Ui) {
+        let conflicts = self.status.paths(Section::Unmerged);
+        let idle = !self.status.is_running();
+        let mut change = None;
+        sidebar_strip(ui, |ui| {
+            let title = match conflicts.len() {
+                1 => "1 file in conflict".to_owned(),
+                count => format!("{count} files in conflict"),
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let menu = icon_button(ui, Icon::More, "Settle all of them");
+                egui::Popup::menu(&menu).show(|ui| {
+                    ui.add_enabled_ui(idle && !conflicts.is_empty(), |ui| {
+                        if ui
+                            .button("Keep current for all")
+                            .on_hover_text("Resolve with the current branch's whole files")
+                            .clicked()
+                        {
+                            change = Some(Change::KeepMine(conflicts.clone()));
+                        }
+                        if ui
+                            .button("Take incoming for all")
+                            .on_hover_text("Resolve with the incoming branch's whole files")
+                            .clicked()
+                        {
+                            change = Some(Change::KeepTheirs(conflicts.clone()));
+                        }
+                        let resolve = ui
+                            .button("Mark all resolved")
+                            .on_hover_text("Resolve with the files as they are on disk");
+                        if resolve.clicked() {
+                            let root = std::path::Path::new(self.instance_path.trim());
+                            self.still_marked = marked_up(root, &conflicts);
+                            let resolve = Change::Resolve(conflicts.clone());
+                            if self.still_marked.is_empty() {
+                                change = Some(resolve);
+                            } else {
+                                self.pending_confirm = Some(resolve);
+                            }
+                        }
+                    });
+                });
+                strip_text(ui, &title, "Open each to resolve it");
+            });
+        });
+        let open = self.conflict.as_ref().map(|editor| editor.path.as_str());
+        let mut clicked = None;
+        rows_table(ui)
+            .sense(egui::Sense::click())
+            .column(Column::remainder().clip(true))
+            .body(|body| {
+                body.rows(ROW_HEIGHT, conflicts.len(), |mut row| {
+                    let path = &conflicts[row.index()];
+                    row.set_selected(open == Some(path.as_str()));
+                    row.col(|ui| {
+                        ui.add_space(SIDE_MARGIN);
+                        Icon::File.show(ui, 14.0, theme::ERROR);
+                        ui.add(egui::Label::new(path).truncate());
+                    });
+                    if row.response().clicked() {
+                        clicked = Some(path.clone());
+                    }
+                });
+            });
+        if let Some(path) = clicked {
+            self.open_conflict(&path);
         }
         if let Some(change) = change {
             self.run(ui.ctx(), false, change);
         }
     }
 
-    /// The commit's summary and description, and the button that commits the staged files to the
-    /// current branch.
-    fn commit_box(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.strong("Summary");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(format!(
-                    "{}/{SUMMARY_LIMIT}",
-                    self.commit_summary.chars().count()
-                ));
-            });
-        });
-        ui.add(
-            egui::TextEdit::singleline(&mut self.commit_summary)
-                .char_limit(SUMMARY_LIMIT)
-                .hint_text("What the change does")
-                .desired_width(f32::INFINITY),
-        );
-        ui.add(
-            egui::TextEdit::multiline(&mut self.commit_description)
-                .hint_text("Description (optional)")
-                .desired_rows(3)
-                .desired_width(f32::INFINITY),
-        );
-        let staged = !self.status.files(Section::Staged).is_empty();
-        let ready = staged && !self.commit_summary.trim().is_empty() && !self.status.is_running();
-        let label = match &self.status.revision {
-            Some(revision) => format!("Commit to {}", revision.branch),
-            None => "Commit".to_owned(),
-        };
-        let size = egui::vec2(ui.available_width(), 32.0);
-        let commit = ui
-            .vertical_centered(|ui| theme::primary(ui, label, ready, size))
-            .inner
-            .on_disabled_hover_text("Stage files and write a summary to commit");
-        if commit.clicked() {
-            let message = commit_message(&self.commit_summary, &self.commit_description);
-            self.run(ui.ctx(), false, Change::Commit(message));
+    /// Opens the conflicted file at `path` in the Conflicts view's editor, keeping the edits
+    /// there if it is the one open.
+    fn open_conflict(&mut self, path: &str) {
+        self.view = View::Conflicts;
+        if !matches!(&self.conflict, Some(editor) if editor.path == path) {
+            let root = std::path::Path::new(self.instance_path.trim());
+            self.conflict = Some(ConflictEditor::open(root, path));
         }
     }
 
-    /// The submit flow's sidebar, as Epic lays it out: the way back to the file browser, the
-    /// changed files by section, and the commit's message at the bottom.
-    fn submit_sidebar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("commit").show(ui, |ui| {
-            ui.add_space(6.0);
-            self.commit_box(ui);
-            ui.add_space(6.0);
-        });
-        ui.horizontal(|ui| {
-            if icon_button(ui, Icon::Back, "Back to file browser").clicked() {
-                self.view = View::Files;
-                self.reread_selected(ui.ctx());
+    /// The current branch's last commits in a card, shown while no file is selected; a click on
+    /// one shows it in the Revisions view.
+    fn latest_commits(&mut self, ui: &mut egui::Ui) {
+        const ROW: f32 = 54.0;
+        const MARGIN: f32 = 24.0;
+        const HEADING: f32 = 44.0;
+        let space = ui.max_rect();
+        if self.latest.revisions.is_empty() {
+            if self.latest.progress == Progress::Done {
+                let hint = "Nothing is committed yet. Select a file to preview it.";
+                ui.centered_and_justified(|ui| ui.weak(hint));
             }
-            ui.heading("Changes");
-            tag_label(ui, &self.status.changed().to_string(), theme::TEXT_WEAK);
+            return;
+        }
+        let rows = self.latest.revisions.len();
+        let size = egui::vec2(
+            (space.width() - 2.0 * MARGIN).clamp(120.0, 640.0),
+            (rows as f32 * ROW + HEADING + 2.0 * MARGIN).min(space.height() - 2.0 * MARGIN),
+        );
+        let card = egui::Rect::from_center_size(space.center(), size);
+        let outline = egui::Stroke::new(1.0, theme::BORDER);
+        ui.painter()
+            .rect_stroke(card, 16, outline, egui::StrokeKind::Inside);
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(card.shrink(MARGIN)));
+        // The heading and the rows fill exactly the height they were given above.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let size = egui::vec2(ui.available_width(), HEADING);
+        ui.allocate_ui(size, |ui| {
+            ui.set_min_size(size);
+            ui.heading("Latest commits");
+            ui.add_space(12.0);
+            ui.separator();
         });
-        ui.separator();
-        self.files(ui);
+        let mut clicked = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+            &mut ui,
+            ROW,
+            rows,
+            |ui, range| {
+                for index in range {
+                    if self.latest_commit(ui, index, ROW).clicked() {
+                        clicked = Some(self.latest.revisions[index].revision.clone());
+                    }
+                }
+            },
+        );
+        if let Some(revision) = clicked {
+            self.show_revision(ui.ctx(), revision);
+        }
+    }
+
+    /// One of the last commits: who made it, its message, and its number and date.
+    fn latest_commit(&self, ui: &mut egui::Ui, index: usize, height: f32) -> egui::Response {
+        let commit = &self.latest.revisions[index];
+        let named = |id: &str| self.branches.name_of(id);
+        let message = match self.latest.merge_message(index, named) {
+            Some(merge) => merge,
+            None => commit.summary().to_owned(),
+        };
+        let size = egui::vec2(ui.available_width(), height);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &message));
+        if response.has_focus() || response.hovered() {
+            ui.painter().rect_filled(rect, 6, theme::HOVER);
+        }
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(index)
+                .max_rect(rect.shrink2(egui::vec2(8.0, 4.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        // A selectable label would take the row's clicks.
+        row.style_mut().interaction.selectable_labels = false;
+        let (disc, _) = row.allocate_exact_size(egui::Vec2::splat(30.0), egui::Sense::hover());
+        row.painter()
+            .circle_filled(disc.center(), 15.0, theme::PRESSED);
+        match commit.created_by.chars().next() {
+            Some(initial) => {
+                let text = theme::semibold(initial.to_uppercase().to_string(), 13.0);
+                row.put(disc, egui::Label::new(text.color(theme::TEXT_WEAK)));
+            }
+            None => Icon::Revision.paint(row.painter(), disc.shrink(7.5), theme::TEXT_WEAK),
+        }
+        row.add_space(4.0);
+        row.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(message).truncate());
+            let mut detail = format!("revision {}", commit.number);
+            if let Some(branch) = named(&commit.branch) {
+                detail = format!("{branch} · {detail}");
+            }
+            if let Some(time) = commit.timestamp {
+                detail.push_str(&format!(" · {}", format_time(time)));
+            }
+            if commit.made_by(self.status.user.as_ref()) {
+                detail.push_str(" · You");
+            } else if !commit.created_by.is_empty() {
+                detail.push_str(&format!(" · {}", commit.created_by));
+            }
+            ui.add(egui::Label::new(egui::RichText::new(detail).small().weak()).truncate());
+        });
+        response
     }
 
     /// Asks the user to confirm a revert, which discards changes the library cannot restore.
@@ -1324,7 +1467,7 @@ impl Instance {
                 "Revert changes?",
                 format!(
                     "Discard the changes to {} file(s)? This cannot be undone. New files stay \
-                     on disk.",
+                     on disk, and files ticked to commit keep their changes.",
                     paths.len()
                 ),
                 "Revert",
@@ -1432,12 +1575,15 @@ impl Instance {
             }
             return;
         }
-        // The line under the tabs ends the header.
-        let toolbar = egui::Panel::top("toolbar").show_separator_line(false);
-        toolbar.show(ui, |ui| {
-            ui.add_space(6.0);
-            self.toolbar(ui);
-        });
+        let panel = |margin| egui::Frame::new().fill(theme::PANEL).inner_margin(margin);
+        egui::Panel::top("toolbar")
+            .frame(panel(egui::Margin {
+                left: 4,
+                right: 10,
+                top: 6,
+                bottom: 6,
+            }))
+            .show(ui, |ui| self.toolbar(ui));
         let refused = self
             .status
             .revision
@@ -1467,8 +1613,25 @@ impl Instance {
             .as_ref()
             .is_some_and(|revision| revision.pending_merge.is_some());
         if merging {
-            egui::Panel::top("merge").show(ui, |ui| self.merge_banner(ui));
+            let tint = theme::BACKGROUND.lerp_to_gamma(theme::WARNING, 0.15);
+            let margin = egui::Margin {
+                left: 28,
+                right: 10,
+                top: 6,
+                bottom: 6,
+            };
+            egui::Panel::top("merge")
+                .frame(panel(margin).fill(tint))
+                .show(ui, |ui| self.merge_banner(ui));
         }
+        egui::Panel::left("rail")
+            .resizable(false)
+            .exact_size(theme::RAIL_WIDTH + 8.0)
+            .frame(panel(egui::Margin::symmetric(4, 6)))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                self.rail(ui);
+            });
         // The History view shows its diff beside the revisions; the others show theirs in place
         // of the file's content.
         if self.view == View::History && matches!(&self.diff, Some((view, _)) if *view == self.view)
@@ -1479,47 +1642,44 @@ impl Instance {
                 .min_size(240.0)
                 .show(ui, |ui| self.diff_panel(ui));
         }
-        // Epic's sidebar: a fifth of the window by default, resizable from 15% to 40%.
         let width = ui.available_width();
-        let sidebar = |id| {
-            egui::Panel::left(id)
-                .resizable(true)
-                .default_size(width * 0.25)
-                .size_range(width * 0.15..=width * 0.4)
-        };
+        // The sidebar is the same panel in both views that have one, so it keeps its width.
+        let sidebar = egui::Panel::left("sidebar")
+            .resizable(true)
+            .frame(panel(egui::Margin::ZERO))
+            .default_size((width * 0.25).max(280.0))
+            .size_range(240.0..=(width * 0.5).max(240.0));
         match self.view {
-            View::Changes => {
-                sidebar("submit").show(ui, |ui| self.submit_sidebar(ui));
-                egui::CentralPanel::default().show(ui, |ui| {
-                    if self.conflict.is_some() {
-                        self.conflict_editor(ui);
-                    } else if matches!(&self.diff, Some((View::Changes, _))) {
-                        self.diff_panel(ui);
-                    } else {
-                        ui.add_space(8.0);
-                        ui.weak("Select a file to see its changes.");
-                    }
-                });
-            }
             View::Files => {
-                sidebar("tree").show(ui, |ui| {
-                    let changed = self.status.changed();
-                    egui::Panel::bottom("tree_footer").show(ui, |ui| {
-                        ui.add_space(6.0);
-                        let label = format!("Commit changes ({changed})");
-                        let size = egui::vec2(ui.available_width(), 32.0);
-                        let commit = ui
-                            .vertical_centered(|ui| theme::primary(ui, label, changed > 0, size))
-                            .inner
-                            .on_disabled_hover_text("No changes to commit");
-                        if commit.clicked() {
-                            self.view = View::Changes;
-                        }
-                        ui.add_space(6.0);
+                let sidebar = sidebar.show(ui, |ui| {
+                    egui::Panel::bottom("commit")
+                        .frame(panel(egui::Margin::same(SIDE_MARGIN as i8)))
+                        .show(ui, |ui| self.commit_box(ui));
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    self.changes_strip(ui);
+                    padded(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        self.tree_tools(ui);
                     });
                     self.file_tree(ui);
                 });
+                self.sidebar_end = sidebar.response.rect.right();
                 egui::CentralPanel::default().show(ui, |ui| self.preview_panel(ui));
+            }
+            View::Conflicts => {
+                let sidebar = sidebar.show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    self.conflict_list(ui);
+                });
+                self.sidebar_end = sidebar.response.rect.right();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if self.conflict.is_some() {
+                        self.conflict_editor(ui);
+                    } else {
+                        let hint = "Select a file to resolve its conflicts";
+                        ui.centered_and_justified(|ui| ui.weak(hint));
+                    }
+                });
             }
             View::History => {
                 if self.history.selected.is_some() {
@@ -2030,19 +2190,36 @@ impl Instance {
         }
         let staged = !self.status.files(Section::Staged).is_empty();
         let mut picked = None;
-        ui.add_enabled_ui(idle && !staged, |ui| {
-            theme::combo_box("toolbar-branch")
-                .selected_text(&current)
-                .show_ui(ui, |ui| {
+        let width = (self.sidebar_end - ui.cursor().left() - 10.0).max(160.0);
+        let button = egui::Button::new((
+            Icon::Branch.atom(),
+            egui::RichText::new(&current).monospace().size(13.0),
+            egui::Atom::grow(),
+            Icon::ChevronDown.atom(),
+        ));
+        let button = button.truncate().min_size(egui::vec2(width, TOOL_HEIGHT));
+        let button = ui
+            .scope(|ui| {
+                ui.set_max_width(width);
+                ui.add_enabled(idle && !staged, button)
+            })
+            .inner
+            .on_hover_text("Switch branch")
+            .on_disabled_hover_text(if staged {
+                "Commit or untick the ticked files to switch branch"
+            } else {
+                "Working…"
+            });
+        egui::Popup::menu(&button).width(width).show(|ui| {
+            egui::ScrollArea::vertical()
+                .max_height(360.0)
+                .show(ui, |ui| {
                     for name in self.branches.names() {
                         if ui.selectable_label(name == current, name).clicked() && name != current {
                             picked = Some(name.to_owned());
                         }
                     }
-                })
-                .response
-                .on_hover_text("Switch branch")
-                .on_disabled_hover_text("Commit or unstage the staged files to switch branch");
+                });
         });
         picked
     }
@@ -2196,10 +2373,7 @@ impl Instance {
         let mut close = false;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            close = ui
-                .small_button("×")
-                .on_hover_text("Close the diff")
-                .clicked();
+            close = icon_button(ui, Icon::Close, "Close the diff").clicked();
             ui.strong(&diff.path);
         });
         self.diff_body(ui);
@@ -2279,80 +2453,75 @@ impl Instance {
     /// The working tree as a tree, marked with its changes; a click opens a folder or previews a
     /// file.
     fn file_tree(&mut self, ui: &mut egui::Ui) {
-        let mut modified_only = self.tree.modified_only;
-        if ui
-            .checkbox(&mut modified_only, "Changed files only")
-            .changed()
-        {
-            self.tree.set_modified_only(modified_only);
-        }
-        if let Progress::Failed(message) = &self.status.progress {
-            ui.colored_label(ui.visuals().error_fg_color, message);
-        }
         if self.tree.rows.is_empty() && self.status.progress == Progress::Done {
-            ui.label(if modified_only {
-                "No changes."
-            } else {
-                "The working tree is empty."
-            });
+            let hint = match self.tree.mode() {
+                _ if self.searching.is_some() => "Searching…",
+                _ if !self.search.trim().is_empty() => "No file has that name",
+                TreeMode::All => "The working tree is empty",
+                TreeMode::Changed | TreeMode::List => "No changes",
+            };
+            ui.add_space(16.0);
+            ui.vertical_centered(|ui| ui.weak(hint));
         }
-        ui.separator();
         let mut clicked = None;
         let mut checked = None;
         let mut ignore = None;
+        let mut revert = None;
+        let mut change = None;
         let idle = !self.status.is_running();
         let tree = &self.tree;
-        let warn = ui.visuals().warn_fg_color;
+        let status = &self.status;
+        let flat = tree.flat();
         rows_table(ui)
-            .striped(true)
             .sense(egui::Sense::click())
-            .column(Column::exact(24.0))
             .column(Column::remainder().clip(true))
             .body(|body| {
                 body.rows(ROW_HEIGHT, tree.rows.len(), |mut row| {
                     let entry = &tree.rows[row.index()];
                     row.set_selected(tree.selected.as_deref() == Some(entry.path.as_str()));
                     row.col(|ui| {
-                        let Some(staged) = tree.staged(&entry.path) else {
-                            return;
-                        };
-                        let conflict = entry.mark.is_some_and(|mark| mark.conflict);
-                        let mut all = staged == Staged::All;
-                        let check = ui
-                            .add_enabled(
-                                idle && !conflict,
-                                egui::Checkbox::without_text(&mut all)
-                                    .indeterminate(staged == Staged::Partly),
-                            )
-                            .on_hover_text(if staged == Staged::All {
-                                "Unstage"
-                            } else {
-                                "Stage"
-                            });
-                        if check.changed() {
-                            checked = Some((entry.path.clone(), staged));
-                        }
-                    });
-                    row.col(|ui| {
-                        ui.add_space(entry.depth as f32 * 14.0);
+                        ui.add_space(SIDE_MARGIN + entry.depth as f32 * 16.0);
                         if entry.folder {
                             chevron(entry.expanded).show(ui, 12.0, theme::TEXT_WEAK);
-                            Icon::Folder.show(ui, 14.0, theme::TEXT_WEAK);
-                            ui.label(entry.name());
+                        } else if !flat {
+                            // As wide as a folder's chevron.
+                            ui.add_space(12.0 + ui.spacing().item_spacing.x);
+                        }
+                        let staged = tree.staged(&entry.path);
+                        let conflict = entry.mark.is_some_and(|mark| mark.conflict);
+                        // A conflict is not committed until it is resolved.
+                        let mut all = staged == Some(Staged::All) && !conflict;
+                        let check = egui::Checkbox::without_text(&mut all)
+                            .indeterminate(staged == Some(Staged::Partly));
+                        let check = ui
+                            .add_enabled(idle && !conflict && staged.is_some(), check)
+                            .on_hover_text("Tick to commit its changes");
+                        if check.changed()
+                            && let Some(staged) = staged
+                        {
+                            checked = Some((entry.path.clone(), staged));
+                        }
+                        let name = if flat { &entry.path } else { entry.name() };
+                        let colour = match entry.mark {
+                            Some(mark) => mark_style(mark).1,
+                            None if entry.holds_changes => theme::WARNING,
+                            None => theme::TEXT,
+                        };
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(SIDE_MARGIN);
                             if let Some(mark) = entry.mark {
                                 mark_label(ui, mark);
                             } else if entry.holds_changes {
-                                dot(ui, warn).on_hover_text("Holds changed files");
+                                badge(ui, "•", theme::WARNING).on_hover_text("Holds changed files");
                             }
-                        } else {
-                            // As wide as a folder's chevron.
-                            ui.add_space(12.0 + ui.spacing().item_spacing.x);
-                            Icon::File.show(ui, 14.0, theme::TEXT_WEAK);
-                            ui.label(entry.name());
-                            if let Some(mark) = entry.mark {
-                                mark_label(ui, mark);
-                            }
-                        }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let name = egui::RichText::new(name).color(colour);
+                                    ui.add(egui::Label::new(name).truncate().selectable(false));
+                                },
+                            );
+                        });
                     });
                     let response = row.response();
                     if response.clicked() {
@@ -2363,6 +2532,30 @@ impl Instance {
                         .mark
                         .is_some_and(|mark| mark.action == LoreFileAction::Add && !mark.staged);
                     response.context_menu(|ui| {
+                        let staged = tree.staged(&entry.path);
+                        let some_unstaged = matches!(staged, Some(Staged::No | Staged::Partly));
+                        let button = egui::Button::new("Revert changes…");
+                        if ui
+                            .add_enabled(idle && some_unstaged, button)
+                            .on_disabled_hover_text("Only changes not ticked can be reverted")
+                            .clicked()
+                        {
+                            revert = Some(tree.changed_under(&entry.path, false));
+                        }
+                        let lock = ui
+                            .add_enabled(idle && !entry.folder, egui::Button::new("Lock"))
+                            .on_hover_text("So no one else can change it on this branch");
+                        if lock.clicked() {
+                            change = Some(Change::Lock(vec![entry.path.clone()]));
+                        }
+                        let resolved = status
+                            .files(Section::Staged)
+                            .iter()
+                            .any(|file| file.resolved && file.path == entry.path);
+                        if resolved && ui.button("Return to conflict").clicked() {
+                            change = Some(Change::Unresolve(vec![entry.path.clone()]));
+                        }
+                        ui.separator();
                         for (label, file) in [
                             ("Add to .loreignore", IgnoreFile::Shared),
                             ("Ignore on this instance only", IgnoreFile::Instance),
@@ -2397,8 +2590,16 @@ impl Instance {
             self.run(ui.ctx(), false, change);
             return;
         }
+        if let Some(paths) = revert {
+            self.pending_confirm = Some(Change::Revert(paths));
+        }
+        if let Some(change) = change {
+            self.run(ui.ctx(), false, change);
+            return;
+        }
         match clicked {
             Some((path, true, _)) => self.tree.toggle(&path),
+            Some((path, false, Some(mark))) if mark.conflict => self.open_conflict(&path),
             Some((path, false, mark)) => {
                 // An added file's diff is all of it, so its text shows first.
                 let changes = mark.is_some_and(|mark| mark.action != LoreFileAction::Add);
@@ -2411,8 +2612,7 @@ impl Instance {
     /// The selected file: its changes, its text, Markdown or image, or its type and size.
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
         let (Some(path), Some(preview)) = (&self.tree.selected, &self.preview) else {
-            ui.add_space(8.0);
-            ui.weak("Select a file to preview it.");
+            self.latest_commits(ui);
             return;
         };
         let path = path.clone();
@@ -2420,12 +2620,18 @@ impl Instance {
         let showing_changes = matches!(self.diff, Some((View::Files, _)));
         let mut changes = showing_changes;
         let mut markdown_source = self.markdown_source;
+        let mut close = false;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.strong(&path);
-            if let Some(mark) = mark {
-                mark_label(ui, mark);
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = icon_button(ui, Icon::Close, "Close the file").clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if let Some(mark) = mark {
+                        mark_label(ui, mark);
+                    }
+                    ui.add(egui::Label::new(theme::semibold(&path, 13.5)).truncate());
+                });
+            });
         });
         let textual = matches!(preview, Preview::Text(_) | Preview::Missing);
         ui.horizontal(|ui| {
@@ -2449,7 +2655,12 @@ impl Instance {
             preview_view(ui, preview, markdown_source);
         }
         self.markdown_source = markdown_source;
-        if changes != showing_changes {
+        if close {
+            self.tree.selected = None;
+            self.preview = None;
+            self.diff = None;
+            self.diff_messages = None;
+        } else if changes != showing_changes {
             self.select_file(ui.ctx(), path, changes);
         }
     }
@@ -2469,17 +2680,20 @@ impl Instance {
         let mut edited = false;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            close = ui
-                .small_button("×")
-                .on_hover_text("Close the editor")
-                .clicked();
-            ui.strong(&editor.path);
-            if remaining > 0 {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("{remaining} conflict(s) left"),
-                );
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = icon_button(ui, Icon::Close, "Close the editor").clicked();
+                let left = match remaining {
+                    0 => "Every conflict is settled".to_owned(),
+                    1 => "1 conflict left".to_owned(),
+                    count => format!("{count} conflicts left"),
+                };
+                if matches!(editor.content, Content::Text { .. }) {
+                    ui.weak(left);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(theme::semibold(&editor.path, 13.5)).truncate());
+                });
+            });
         });
         ui.horizontal(|ui| {
             let path = vec![editor.path.clone()];
@@ -2613,11 +2827,53 @@ fn chevron(expanded: bool) -> Icon {
     }
 }
 
-/// A small filled circle, as a label.
-fn dot(ui: &mut egui::Ui, colour: egui::Color32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 3.0, colour);
-    response
+/// The strip at the top of a sidebar, over its whole width.
+fn sidebar_strip(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(theme::HOVER)
+        .inner_margin(egui::Margin::symmetric(SIDE_MARGIN as i8, 8))
+        .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 34.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 26.0;
+                ui.set_min_width(ui.available_width());
+                contents(ui);
+            });
+        });
+}
+
+/// A strip's text: a title over a detail, or the title alone on both lines.
+fn strip_text(ui: &mut egui::Ui, title: &str, detail: &str) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
+    let label = format!("{title} {detail}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label.trim()));
+    let painter = ui.painter().with_clip_rect(rect);
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let lift = if detail.is_empty() { 0.0 } else { 8.0 };
+    for (text, offset, colour) in [
+        (title, -lift, theme::TEXT),
+        (detail, lift, theme::TEXT_WEAK),
+    ] {
+        let place = rect.center() + egui::vec2(0.0, offset);
+        let align = egui::Align2::CENTER_CENTER;
+        painter.text(place, align, text, small.clone(), colour);
+    }
+}
+
+/// A part of a sidebar with the sidebar's margins, which the lists in it run through.
+fn padded(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(SIDE_MARGIN as i8, 8))
+        .show(ui, contents);
+}
+
+/// How many files are changed, in words.
+fn changes(count: usize) -> String {
+    match count {
+        1 => "1 changed file".to_owned(),
+        count => format!("{count} changed files"),
+    }
 }
 
 /// A table whose cells lay their widgets out in a row, centred on the row's height: by default a
@@ -2707,7 +2963,7 @@ fn merge_check_summary(check: &MergeCheck) -> String {
         }
         Progress::Done => {
             let mut summary = format!(
-                "{} file(s) merge cleanly, and {} conflict; resolve them in Changes before \
+                "{} file(s) merge cleanly, and {} conflict; resolve them in Conflicts before \
                  committing the merge:",
                 check.changes, check.conflict_count
             );
@@ -2726,19 +2982,39 @@ fn merge_check_summary(check: &MergeCheck) -> String {
     }
 }
 
-/// A file's change as a letter in its colour, with the change named on hover.
-fn mark_label(ui: &mut egui::Ui, mark: Mark) {
-    let visuals = ui.visuals();
-    let (letter, colour, name) = match mark.action {
-        _ if mark.conflict => ("!", visuals.error_fg_color, "conflict"),
+/// A file's change as a letter, its colour and its name.
+fn mark_style(mark: Mark) -> (&'static str, egui::Color32, &'static str) {
+    match mark.action {
+        _ if mark.conflict => ("!", theme::ERROR, "conflict"),
         LoreFileAction::Add => ("A", ADDED, "added"),
-        LoreFileAction::Keep => ("M", visuals.warn_fg_color, "modified"),
-        LoreFileAction::Delete => ("D", visuals.error_fg_color, "deleted"),
-        LoreFileAction::Move => ("R", visuals.hyperlink_color, "moved"),
-        LoreFileAction::Copy => ("C", visuals.hyperlink_color, "copied"),
-    };
-    ui.colored_label(colour, egui::RichText::new(letter).strong())
-        .on_hover_text(name);
+        LoreFileAction::Keep => ("M", theme::WARNING, "modified"),
+        LoreFileAction::Delete => ("D", theme::ERROR, "deleted"),
+        LoreFileAction::Move => ("R", theme::ACCENT_TEXT, "moved"),
+        LoreFileAction::Copy => ("C", theme::ACCENT_TEXT, "copied"),
+    }
+}
+
+/// A file's change as a badge, with the change named on hover.
+fn mark_label(ui: &mut egui::Ui, mark: Mark) {
+    let (letter, colour, name) = mark_style(mark);
+    badge(ui, letter, colour).on_hover_text(name);
+}
+
+/// A character on a small square of its colour.
+fn badge(ui: &mut egui::Ui, text: &str, colour: egui::Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4, colour.gamma_multiply(0.18));
+    let font = egui::FontId::proportional(10.5);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        colour,
+    );
+    response
 }
 
 /// A text file's lines with their numbers, drawing only the lines in view.
@@ -2808,21 +3084,6 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
             ui.label(line);
         }
     }
-}
-
-/// A commit message from its summary and description: the summary alone, or the two parted by a
-/// blank line.
-#[lore_macro::test_pub]
-fn commit_message(summary: &str, description: &str) -> String {
-    match (summary.trim(), description.trim()) {
-        (summary, "") => summary.to_owned(),
-        (summary, description) => format!("{summary}\n\n{description}"),
-    }
-}
-
-/// The start of a revision hash, enough to tell revisions apart in a header.
-fn short(revision: &str) -> &str {
-    &revision[..revision.len().min(12)]
 }
 
 /// A commit time, in milliseconds since the Unix epoch, as local date and time.

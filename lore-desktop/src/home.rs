@@ -171,6 +171,7 @@ pub fn card_state(status: &StatusModel) -> Option<(Icon, String, egui::Color32)>
     if let Progress::Failed(_) = &status.progress {
         return state(Icon::Warning, "Can't be read", theme::ERROR);
     }
+    let (icon, text, colour) = remote_state(status)?;
     let revision = status.revision.as_ref()?;
     if revision.pending_merge.is_some() {
         return state(Icon::Branch, "Merging", theme::WARNING);
@@ -185,18 +186,25 @@ pub fn card_state(status: &StatusModel) -> Option<(Icon, String, egui::Color32)>
             }
         }
     }
+    state(icon, text, colour)
+}
+
+/// How a repository stands against its remote, with its icon and the icon's colour. `None` while
+/// its status has not been read.
+pub fn remote_state(status: &StatusModel) -> Option<(Icon, &'static str, egui::Color32)> {
+    let revision = status.revision.as_ref()?;
     if status.local_only() {
-        return state(Icon::Computer, "Local only", theme::TEXT_WEAK);
+        return Some((Icon::Computer, "Local only", theme::TEXT_WEAK));
     }
-    match revision.remote {
-        RemoteState::InSync => state(Icon::CloudCheck, "Synced", theme::ADDED),
-        RemoteState::Ahead => state(Icon::Up, "Ahead", theme::ACCENT_TEXT),
-        RemoteState::Behind => state(Icon::Down, "Behind", theme::ACCENT_TEXT),
-        RemoteState::Diverged => state(Icon::UpDown, "Diverged", theme::WARNING),
-        RemoteState::NoBranch => state(Icon::Cloud, "Not pushed", theme::TEXT_WEAK),
-        RemoteState::Unauthorized => state(Icon::Lock, "Signed out", theme::WARNING),
-        RemoteState::Unavailable => state(Icon::Cloud, "Offline", theme::TEXT_WEAK),
-    }
+    Some(match revision.remote {
+        RemoteState::InSync => (Icon::CloudCheck, "Synced", theme::ADDED),
+        RemoteState::Ahead => (Icon::Up, "Ahead", theme::ACCENT_TEXT),
+        RemoteState::Behind => (Icon::Down, "Behind", theme::ACCENT_TEXT),
+        RemoteState::Diverged => (Icon::UpDown, "Diverged", theme::WARNING),
+        RemoteState::NoBranch => (Icon::Cloud, "Not pushed", theme::TEXT_WEAK),
+        RemoteState::Unauthorized => (Icon::Lock, "Signed out", theme::WARNING),
+        RemoteState::Unavailable => (Icon::Cloud, "Offline", theme::TEXT_WEAK),
+    })
 }
 
 fn pick_folder() -> Option<String> {
@@ -524,22 +532,8 @@ impl HomeState {
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = TOOL_HEIGHT;
             ui.spacing_mut().button_padding.x = 14.0;
-            let search = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Search repositories…")
-                    .align(egui::Align2::LEFT_CENTER)
-                    .margin(egui::Margin {
-                        left: 36,
-                        right: 10,
-                        top: 4,
-                        bottom: 4,
-                    })
-                    .min_size(egui::vec2(0.0, TOOL_HEIGHT))
-                    .desired_width(210.0),
-            );
-            let place = search.rect.left_center() + egui::vec2(21.0, 0.0);
-            let place = egui::Rect::from_center_size(place, egui::Vec2::splat(14.0));
-            Icon::Search.paint(ui.painter(), place, theme::TEXT_WEAK);
+            let hint = "Search repositories…";
+            theme::search_field(ui, &mut self.search, hint, egui::vec2(210.0, TOOL_HEIGHT));
             if self.tab == Tab::Local {
                 let sort =
                     egui::Button::new(Icon::Sort.atom()).min_size(egui::Vec2::splat(TOOL_HEIGHT));
@@ -605,7 +599,7 @@ impl HomeState {
         theme::nav_bar(ui, |ui| {
             let remote = self.tab == Tab::Remote;
             let listed = (self.list_progress == Progress::Done).then_some(self.repositories.len());
-            if theme::nav_tab(ui, None, "Remote repositories", listed, remote).clicked() {
+            if theme::nav_tab(ui, "Remote repositories", listed, remote).clicked() {
                 self.tab = Tab::Remote;
                 // The first remote is listed unless the user has chosen another.
                 if self.remote.is_none() {
@@ -613,7 +607,7 @@ impl HomeState {
                 }
             }
             let recent = Some(library.recent.len());
-            if theme::nav_tab(ui, None, "Local repositories", recent, !remote).clicked() {
+            if theme::nav_tab(ui, "Local repositories", recent, !remote).clicked() {
                 self.tab = Tab::Local;
             }
         });

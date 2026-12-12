@@ -101,16 +101,18 @@ million-row lists, and one native binary. In build order, foundations first:
       Text is read up to 1 MB and images up to 64 MB. Markdown is rendered line by line: headings,
       lists, quotes and code blocks, without inline emphasis, links or tables. Checked by hand
       against a local `loreserver`: modified, deleted, added and whole-folder changes marked, and
-      text, Markdown, PNG and binary previews read.
-- [x] Commit view: checkboxes per file and folder, Stage all / Unstage all / Revert all, a Summary
-      (up to 72 characters) and a Description, and a button naming the branch. Each file in
-      Changes has a checkbox that stages or unstages it; in Files, a changed file or a folder
-      holding changes has one, mixed when part of what it holds is staged, and stages or unstages
-      everything changed under it. Conflicts are left out until resolved. The message is the
-      summary, then a blank line and the description. Revert all asks first, and leaves new files
-      on disk, as `lore file reset` does. Checked by hand on a local-only repository: folder
-      checkboxes over modified, added and deleted files and a deleted folder, a two-part commit
-      message read back from the history, and Revert all.
+      text, Markdown, PNG and binary previews read. Later changed: the rows have no file icons, the
+      filter is three modes (every file, the changed ones as a tree, the changed ones as a list),
+      and a search by name with `*` as a wildcard looks through the whole tree on disk in the
+      background, listing up to 1000 matches.
+- [x] Commit: each row has a checkbox, which stages or unstages a changed file or everything
+      changed under a folder, and is mixed when part of it is staged. One over the tree does so
+      for the whole instance. Conflicts are left out until resolved. The commit message is one
+      field under the tree, over a button naming the branch. Reverting, from a row's menu or for
+      every file not staged, asks first and leaves new files on disk, as `lore file reset` does;
+      the library refuses to revert a staged file. Checked by hand on a local-only repository:
+      folder checkboxes over modified, added and deleted files and a deleted folder, and a merge
+      resolved and committed.
 - [x] Revisions: another branch's history through a branch selector, descriptions expanded in
       place, "You" for your own revisions, and sync to a chosen revision. A revision with more
       than a summary has an arrow that shows up to 12 lines of its message in the list. "You"
@@ -170,20 +172,18 @@ million-row lists, and one native binary. In build order, foundations first:
       `Merge <source> into <target>`, each side named by the branch its parent was committed on
       (from the revision's `branch` metadata and the branch list), or by its revision where that
       branch isn't listed.
-- [x] Look and layout: the layout of Epic's client, read from its source, in a quieter look of our
-      own. `theme.rs` holds the look: near-black greys, one muted blue accent, the system's
+- [x] Look and layout: one sidebar and a rail of views, in a quiet look of our own. `theme.rs` holds the look: near-black greys, one muted blue accent, the system's
       interface font on Windows (Segoe UI; macOS and Linux keep egui's until a font is bundled),
       and rounded outlines. `icon.rs` draws every icon as single-colour lines, so none is an emoji
       or a font's glyph. A one-row header holds the way back to the repositories, the
-      repository's name with its state, the branch switcher, Sync, Push, a Custom view button when
-      the view leaves paths out, and a settings menu holding Refresh, Scan, Edit view, the forced
-      changes and sign in or out. Below it are tabs for File browser, Revisions, Branches and
-      Locks. The file
-      browser keeps the tree in a left sidebar (a quarter of the window, resizable from 15% to
-      40%) with Commit changes at its foot, and the selected file beside it. Commit changes opens
-      the submit flow: the sidebar holds Back to file browser, the changes by section and the
-      commit message, and clicking a file shows its diff, or a conflict in the editor, beside it.
-      Merges in progress show as a banner.
+      branch switcher as wide as the sidebar, the state against the remote, a Custom view button
+      when the view leaves paths out, Sync, Push, and a menu holding Refresh, Scan, Edit view, the
+      forced changes and sign in or out. A rail down the left edge holds the views: Files,
+      Revisions, Branches, Locks, and Conflicts with their count while a merge left some. Files
+      keeps the tree, its search and the commit message in one sidebar (a quarter of the window by
+      default, resizable up to half), and beside it the selected file or, with none, the branch's
+      last 20 commits, which open in Revisions. Conflicts lists its files in the same sidebar, with
+      the conflict editor beside it. Merges in progress show as a banner.
 - [ ] Installers per platform, and updates. Waiting on the owner's choices, as each one
       publishes something or needs credentials: where releases are hosted (the fork's GitHub
       Releases, or elsewhere), whether builds are signed (an Authenticode certificate on Windows,

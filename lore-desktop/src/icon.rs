@@ -20,7 +20,6 @@ pub const SIZE: f32 = 15.0;
 /// An icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
-    Back,
     Branch,
     Check,
     ChevronDown,
@@ -35,6 +34,7 @@ pub enum Icon {
     Folder,
     Home,
     Link,
+    List,
     Lock,
     More,
     Pencil,
@@ -42,8 +42,10 @@ pub enum Icon {
     Refresh,
     Revision,
     Search,
-    Settings,
     Sort,
+    Tree,
+    TreeChanged,
+    Undo,
     Up,
     UpDown,
     Warning,
@@ -71,14 +73,19 @@ const CLOUD: &[Part] = &[
     To(9.0, 19.0),
 ];
 
+const TREE_ROOT: &[Part] = &[
+    To(3.5, 2.5),
+    To(10.5, 2.5),
+    To(10.5, 6.5),
+    To(3.5, 6.5),
+    To(3.5, 2.5),
+];
+const TREE_TRUNK: &[Part] = &[To(7.0, 6.5), To(7.0, 19.0), To(14.0, 19.0)];
+
 impl Icon {
     /// The icon's outlines, each drawn without lifting the pen.
     fn outlines(self) -> &'static [&'static [Part]] {
         match self {
-            Self::Back => &[
-                &[To(20.0, 12.0), To(4.5, 12.0)],
-                &[To(11.0, 5.5), To(4.5, 12.0), To(11.0, 18.5)],
-            ],
             Self::Branch => &[
                 &[Circle(6.5, 5.0, 2.5)],
                 &[Circle(6.5, 19.0, 2.5)],
@@ -151,6 +158,14 @@ impl Icon {
                 ],
                 &[To(8.5, 12.0), To(15.5, 12.0)],
             ],
+            Self::List => &[
+                &[To(9.0, 6.0), To(20.5, 6.0)],
+                &[To(9.0, 12.0), To(20.5, 12.0)],
+                &[To(9.0, 18.0), To(20.5, 18.0)],
+                &[Circle(4.5, 6.0, 0.6)],
+                &[Circle(4.5, 12.0, 0.6)],
+                &[Circle(4.5, 18.0, 0.6)],
+            ],
             Self::Lock => &[
                 &[
                     To(4.5, 10.5),
@@ -196,18 +211,45 @@ impl Icon {
                 &[Circle(10.5, 10.5, 7.0)],
                 &[To(15.5, 15.5), To(21.0, 21.0)],
             ],
-            Self::Settings => &[
-                &[To(3.0, 7.5), To(12.5, 7.5)],
-                &[Circle(15.5, 7.5, 3.0)],
-                &[To(18.5, 7.5), To(21.0, 7.5)],
-                &[To(3.0, 16.5), To(5.5, 16.5)],
-                &[Circle(8.5, 16.5, 3.0)],
-                &[To(11.5, 16.5), To(21.0, 16.5)],
-            ],
             Self::Sort => &[
                 &[To(4.0, 6.5), To(20.0, 6.5)],
                 &[To(4.0, 12.0), To(15.0, 12.0)],
                 &[To(4.0, 17.5), To(10.0, 17.5)],
+            ],
+            Self::Tree => &[
+                TREE_ROOT,
+                TREE_TRUNK,
+                &[To(7.0, 10.0), To(14.0, 10.0)],
+                &[
+                    To(14.0, 7.5),
+                    To(20.5, 7.5),
+                    To(20.5, 12.5),
+                    To(14.0, 12.5),
+                    To(14.0, 7.5),
+                ],
+                &[
+                    To(14.0, 16.5),
+                    To(20.5, 16.5),
+                    To(20.5, 21.5),
+                    To(14.0, 21.5),
+                    To(14.0, 16.5),
+                ],
+            ],
+            // The tree, with dots for the changed files it is down to.
+            Self::TreeChanged => &[
+                TREE_ROOT,
+                TREE_TRUNK,
+                &[To(7.0, 10.0), To(14.0, 10.0)],
+                &[Circle(17.0, 10.0, 1.2)],
+                &[Circle(17.0, 19.0, 1.2)],
+            ],
+            Self::Undo => &[
+                &[To(8.5, 4.5), To(3.5, 9.5), To(8.5, 14.5)],
+                &[
+                    To(3.5, 9.5),
+                    Arc(15.0, 14.5, 5.0, 270.0, 450.0),
+                    To(10.0, 19.5),
+                ],
             ],
             Self::Up => &[
                 &[To(12.0, 19.5), To(12.0, 5.0)],

@@ -114,9 +114,8 @@ fn finished(files: &[(&str, Section)]) -> StatusModel {
 }
 
 #[test]
-fn a_change_that_fails_keeps_the_last_status_and_selection() {
+fn a_change_that_fails_keeps_the_last_status() {
     let mut model = finished(&[("a", Section::Unstaged)]);
-    model.toggle(Section::Unstaged, 0);
 
     model.start();
     assert_eq!(model.progress, Progress::Running);
@@ -124,7 +123,6 @@ fn a_change_that_fails_keeps_the_last_status_and_selection() {
 
     assert!(matches!(model.progress, Progress::Failed(_)));
     assert_eq!(paths(&model, Section::Unstaged), ["a"]);
-    assert_eq!(model.selected_paths(Section::Unstaged), ["a"]);
 }
 
 #[test]
@@ -179,34 +177,12 @@ fn only_an_empty_remote_url_is_local_only() {
 }
 
 #[test]
-fn begin_replaces_the_last_status_and_its_selection() {
+fn begin_replaces_the_last_status() {
     let mut model = finished(&[("a", Section::Unstaged)]);
-    model.toggle(Section::Unstaged, 0);
 
     model.start();
     model.apply(StatusMessage::Begin);
 
     assert!(model.files(Section::Unstaged).is_empty());
-    assert!(model.selected_paths(Section::Unstaged).is_empty());
     assert!(model.revision.is_none());
-}
-
-#[test]
-fn selection_toggles_per_section_in_display_order() {
-    let mut model = finished(&[
-        ("c", Section::Unstaged),
-        ("a", Section::Unstaged),
-        ("b", Section::Unstaged),
-        ("s", Section::Staged),
-    ]);
-    // Rows sort on completion, so index 2 is "c" and index 0 is "a".
-    model.toggle(Section::Unstaged, 2);
-    model.toggle(Section::Unstaged, 0);
-    assert_eq!(model.selected_paths(Section::Unstaged), ["a", "c"]);
-    assert!(model.selected_paths(Section::Staged).is_empty());
-
-    model.toggle(Section::Unstaged, 2);
-    assert_eq!(model.selected_paths(Section::Unstaged), ["a"]);
-    assert!(model.is_selected(Section::Unstaged, 0));
-    assert!(!model.is_selected(Section::Unstaged, 2));
 }

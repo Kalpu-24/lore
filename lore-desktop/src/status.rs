@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: MIT
 //! The working tree status view's model: what a status call reported, folded from its events.
 
-use std::collections::BTreeSet;
-
 use lore::interface::LoreEvent;
 use lore::interface::LoreFileAction;
 use lore::interface::LoreNodeType;
@@ -88,14 +86,6 @@ impl Section {
             (true, true) => Self::Unmerged,
             (true, false) => Self::Staged,
             (false, _) => Self::Unstaged,
-        }
-    }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Staged => "Staged",
-            Self::Unmerged => "Unmerged",
-            Self::Unstaged => "Not staged",
         }
     }
 
@@ -242,14 +232,11 @@ pub enum Progress {
     Failed(String),
 }
 
-/// The status view's state: the last status call's results, by section, and the rows selected
-/// in each.
+/// The status view's state: the last status call's results, by section.
 #[derive(Debug, Default)]
 pub struct StatusModel {
     pub revision: Option<RevisionSummary>,
     sections: [Vec<FileRow>; 3],
-    /// Indexes into `sections`, which change only on [`StatusMessage::Begin`].
-    selected: [BTreeSet<usize>; 3],
     pub progress: Progress,
     /// The last progress the running call reported.
     pub note: Option<(String, Option<f32>)>,
@@ -280,9 +267,6 @@ impl StatusModel {
                 self.revision = None;
                 for files in &mut self.sections {
                     files.clear();
-                }
-                for selected in &mut self.selected {
-                    selected.clear();
                 }
             }
             StatusMessage::Progress(label, fraction) => self.note = Some((label, fraction)),
@@ -317,24 +301,11 @@ impl StatusModel {
         self.progress == Progress::Running
     }
 
-    /// Selects the row at `index` in `section`, or clears it if it was selected.
-    pub fn toggle(&mut self, section: Section, index: usize) {
-        let selected = &mut self.selected[section.index()];
-        if !selected.remove(&index) {
-            selected.insert(index);
-        }
-    }
-
-    pub fn is_selected(&self, section: Section, index: usize) -> bool {
-        self.selected[section.index()].contains(&index)
-    }
-
-    /// The paths of the rows selected in `section`, in display order.
-    pub fn selected_paths(&self, section: Section) -> Vec<String> {
-        let files = self.files(section);
-        self.selected[section.index()]
+    /// The paths of the files in `section`, in display order.
+    pub fn paths(&self, section: Section) -> Vec<String> {
+        self.files(section)
             .iter()
-            .map(|&index| files[index].path.clone())
+            .map(|file| file.path.clone())
             .collect()
     }
 }

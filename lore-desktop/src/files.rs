@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use lore::interface::LoreFileAction;
 
@@ -41,6 +42,18 @@ pub enum Staged {
     No,
     Partly,
     All,
+}
+
+/// Which files the tree shows, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TreeMode {
+    /// The whole working tree, in its folders.
+    #[default]
+    All,
+    /// Only changed files, in their folders.
+    Changed,
+    /// Only changed files, in one list.
+    List,
 }
 
 /// A file or folder in a folder. Folders order before files, then by name.
@@ -83,8 +96,11 @@ pub struct FileTree {
     /// For each folder holding changes, how many of them are staged and how many there are.
     staged_under: HashMap<String, (usize, usize)>,
     expanded: BTreeSet<String>,
-    /// Only changed files, and the folders that hold them, are shown.
-    pub modified_only: bool,
+    mode: TreeMode,
+    /// What the names shown are searched for; empty shows them all.
+    search: String,
+    /// The files on disk the search found, whether changed or not.
+    found: Vec<String>,
     /// The rows shown, in order.
     pub rows: Vec<TreeRow>,
     pub selected: Option<String>,
@@ -96,7 +112,7 @@ impl FileTree {
         if self.root != Path::new(root) {
             *self = Self {
                 root: root.into(),
-                modified_only: self.modified_only,
+                mode: self.mode,
                 ..Self::default()
             };
         }
@@ -181,9 +197,31 @@ impl FileTree {
         self.rebuild();
     }
 
-    pub fn set_modified_only(&mut self, modified_only: bool) {
-        self.modified_only = modified_only;
+    pub fn mode(&self) -> TreeMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: TreeMode) {
+        self.mode = mode;
         self.rebuild();
+    }
+
+    /// Shows only the changed files `search` finds, until [`Self::set_found`] adds the others.
+    pub fn set_search(&mut self, search: &str) {
+        self.search = search.trim().to_owned();
+        self.found.clear();
+        self.rebuild();
+    }
+
+    /// Adds the files on disk the search found.
+    pub fn set_found(&mut self, found: Vec<String>) {
+        self.found = found;
+        self.rebuild();
+    }
+
+    /// The working tree's root.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn mark(&self, path: &str) -> Option<Mark> {
@@ -197,7 +235,11 @@ impl FileTree {
 
     /// Lays out the rows shown, reading from disk the folders shown that were not read yet.
     fn rebuild(&mut self) {
-        if !self.modified_only {
+        if self.flat() {
+            self.rows = self.flat_rows();
+            return;
+        }
+        if self.mode == TreeMode::All {
             let unread: Vec<String> = std::iter::once("")
                 .chain(self.expanded.iter().map(String::as_str))
                 .filter(|folder| !self.on_disk.contains_key(*folder))
@@ -213,11 +255,44 @@ impl FileTree {
         self.rows = rows;
     }
 
+    /// The changed files the search finds, and in [`TreeMode::All`] the others it found on disk,
+    /// in one list by path.
+    fn flat_rows(&self) -> Vec<TreeRow> {
+        let on_disk = match self.mode {
+            TreeMode::All => self.found.as_slice(),
+            TreeMode::Changed | TreeMode::List => &[],
+        };
+        let mut paths: Vec<&String> = self
+            .marks
+            .keys()
+            .filter(|path| name_matches(path, &self.search))
+            .chain(on_disk)
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+            .into_iter()
+            .map(|path| TreeRow {
+                path: path.clone(),
+                depth: 0,
+                folder: false,
+                expanded: false,
+                mark: self.marks.get(path).copied(),
+                holds_changes: false,
+            })
+            .collect()
+    }
+
+    /// Whether the rows are one list of whole paths, rather than a tree.
+    pub fn flat(&self) -> bool {
+        self.mode == TreeMode::List || !self.search.is_empty()
+    }
+
     /// Appends the rows of `folder`'s entries, and of the open folders among them, depth first.
     fn push_rows(&self, folder: &str, depth: usize, rows: &mut Vec<TreeRow>) {
         let mut entries: BTreeSet<&Entry> =
             self.changed.get(folder).into_iter().flatten().collect();
-        if !self.modified_only {
+        if self.mode == TreeMode::All {
             entries.extend(self.on_disk.get(folder).into_iter().flatten());
         }
         for entry in entries {
@@ -287,6 +362,53 @@ fn read_folder(root: &Path, folder: &str) -> BTreeSet<Entry> {
             })
         })
         .collect()
+}
+
+/// The most files a search of the working tree lists.
+pub const FOUND_LIMIT: usize = 1000;
+
+/// Whether the name of the file at `path` matches `search`, whatever the case: it holds the text
+/// between the `*`s in order. A search with a `/` matches the whole path.
+pub fn name_matches(path: &str, search: &str) -> bool {
+    let path = path.to_lowercase();
+    let mut rest = if search.contains('/') {
+        path.as_str()
+    } else {
+        path.rsplit('/').next().unwrap_or(&path)
+    };
+    search.to_lowercase().split('*').all(|part| {
+        rest.find(part).is_some_and(|at| {
+            rest = &rest[at + part.len()..];
+            true
+        })
+    })
+}
+
+/// The files below the working tree's `root` whose names match `search`, up to [`FOUND_LIMIT`].
+/// Walks every folder, so it belongs on a thread of its own; it stops once `wanted` has no owner.
+pub fn find_files(root: &Path, search: &str, wanted: &Weak<()>) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![String::new()];
+    while let Some(folder) = folders.pop() {
+        if wanted.strong_count() == 0 {
+            break;
+        }
+        for entry in read_folder(root, &folder) {
+            let path = match folder.as_str() {
+                "" => entry.name,
+                folder => format!("{folder}/{}", entry.name),
+            };
+            if !entry.is_file {
+                folders.push(path);
+            } else if name_matches(&path, search) {
+                found.push(path);
+                if found.len() == FOUND_LIMIT {
+                    return found;
+                }
+            }
+        }
+    }
+    found
 }
 
 /// What the preview of a file shows.

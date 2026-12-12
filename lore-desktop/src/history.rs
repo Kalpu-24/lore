@@ -268,10 +268,15 @@ impl HistoryModel {
         if target.is_none() && source.is_none() {
             return None;
         }
-        let source = source.unwrap_or_else(|| merged.clone());
-        let target = target.unwrap_or_else(|| parent.clone());
+        let source = source.unwrap_or_else(|| short(merged).to_owned());
+        let target = target.unwrap_or_else(|| short(parent).to_owned());
         Some(format!("Merge {source} into {target}"))
     }
+}
+
+/// The start of a revision hash, enough to tell revisions apart in a line of text.
+pub fn short(revision: &str) -> &str {
+    &revision[..revision.len().min(12)]
 }
 
 /// The most lines of a message an expanded revision shows in the list; the details below it show

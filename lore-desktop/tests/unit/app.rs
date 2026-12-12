@@ -8,8 +8,9 @@ use lore::interface::LoreFileAction;
 use lore_base::test_util::TempDir;
 use lore_desktop::app::LoreDesktop;
 use lore_desktop::files::read_preview;
+use lore_desktop::history::HistoryMessage;
+use lore_desktop::history::RevisionRow;
 use lore_desktop::instance::View;
-use lore_desktop::instance::commit_message;
 use lore_desktop::library::Library;
 use lore_desktop::status::FileRow;
 use lore_desktop::status::Section;
@@ -181,10 +182,37 @@ fn status_draws_only_the_rows_in_view() {
 }
 
 #[test]
-fn a_commit_message_parts_summary_and_description_with_a_blank_line() {
-    assert_eq!(commit_message("  Fix the door  ", " \n "), "Fix the door");
-    assert_eq!(
-        commit_message("Fix the door", "\nIt opened inwards.\n\nNow outwards.\n"),
-        "Fix the door\n\nIt opened inwards.\n\nNow outwards."
-    );
+fn every_view_draws_with_a_merge_in_conflict_and_commits_to_list() {
+    let mut app = window_with(3);
+    let tab = &mut app.tabs[0];
+    tab.status.apply(StatusMessage::File(FileRow {
+        path: "door.txt".to_owned(),
+        from_path: None,
+        action: LoreFileAction::Keep,
+        size: 1,
+        section: Section::Unmerged,
+        folder: false,
+        resolved: false,
+    }));
+    let latest = &mut tab.latest;
+    latest.start();
+    for number in [2, 1] {
+        latest.apply(HistoryMessage::Revision(RevisionRow {
+            number,
+            ..Default::default()
+        }));
+        latest.apply(HistoryMessage::Message("Fix the door".to_owned()));
+    }
+    latest.apply(HistoryMessage::Complete(Ok(())));
+    for view in [
+        View::Files,
+        View::History,
+        View::Branches,
+        View::Locks,
+        View::Conflicts,
+    ] {
+        app.tabs[0].view = view;
+        let (shapes, _) = draw(&mut app, 1);
+        assert!(shapes > 0, "{view:?}");
+    }
 }

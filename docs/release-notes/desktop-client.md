@@ -3,9 +3,11 @@ type: feature
 ---
 
 - `lore-desktop`: Added a graphical desktop client for Windows, macOS and Linux, built from this
-  repository on the `lore` library. It has a dark theme, a header with the branch switcher, Sync,
-  Push and a settings menu, and tabs for the file browser, revisions, branches and locks, with the
-  file browser and the commit flow in a resizable sidebar beside the selected file. It opens
+  repository on the `lore` library. It has a dark theme, a header with the branch switcher, the
+  state against the remote, Sync, Push and a menu, and a rail of views for files, revisions,
+  branches, locks and a merge's conflicts. One resizable sidebar lists the files, as a tree or a
+  list, with a search by name, a checkbox on each change and the commit message; beside it is the
+  selected file, or the branch's latest commits. It opens
   repository instances in tabs it remembers, from a home page that searches and sorts them, shows
   each one's branch and whether it has changes or is in sync, creates local repositories and
   clones from named remotes. It browses the
