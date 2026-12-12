@@ -37,9 +37,10 @@ instance to open.
    Or start the client with no path, press **Add existing** on the home page, and pick the
    instance's root folder.
 
-3. **Open more instances.** Press **+** beside the tabs for another tab, and **×** to close one. The
-   client remembers the open instances when it closes, and opens them again next time. It keeps them
-   in its per-user data directory:
+3. **Open more instances.** Press the repository's name at the top left. **Open another in a new
+   tab** adds a tab, and **All repositories** returns this one to the home page. Tabs show once there
+   is more than one. The client remembers the open instances when it closes, and opens them again
+   next time. It keeps them in its per-user data directory:
 
    | Platform | Directory |
    | --- | --- |
@@ -55,8 +56,8 @@ instance to open.
 
 ## Result
 
-The client opens on the instance in its **Files** view, with its branch and its remote state in
-the header and its changed files marked in the tree.
+The client opens on the instance's **Home** page, with its branch in the header, its changed files
+ready to commit, and the branch's latest commits beside them.
 
 ## See also
 

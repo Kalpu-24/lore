@@ -8,6 +8,8 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
@@ -15,6 +17,7 @@ use eframe::egui;
 use lore::auth::LoreAuthLocalUserInfoArgs;
 use lore::auth::LoreAuthLoginInteractiveArgs;
 use lore::auth::LoreAuthLogoutArgs;
+use lore::branch::LoreBranchArchiveArgs;
 use lore::branch::LoreBranchCreateArgs;
 use lore::branch::LoreBranchMergeAbortArgs;
 use lore::branch::LoreBranchMergeResolveArgs;
@@ -22,8 +25,10 @@ use lore::branch::LoreBranchMergeResolveMineArgs;
 use lore::branch::LoreBranchMergeResolveTheirsArgs;
 use lore::branch::LoreBranchMergeStartArgs;
 use lore::branch::LoreBranchMergeUnresolveArgs;
+use lore::branch::LoreBranchProtectArgs;
 use lore::branch::LoreBranchPushArgs;
 use lore::branch::LoreBranchSwitchArgs;
+use lore::branch::LoreBranchUnprotectArgs;
 use lore::call_delegation::run_command;
 use lore::file::LoreFileResetArgs;
 use lore::file::LoreFileStageArgs;
@@ -42,6 +47,8 @@ use lore::repository::LoreRepositoryConfigGetArgs;
 use lore::repository::LoreRepositoryCreateArgs;
 use lore::repository::LoreVfsType;
 use lore::revision::LoreRevisionCommitArgs;
+use lore::revision::LoreRevisionRevertAbortArgs;
+use lore::revision::LoreRevisionRevertArgs;
 use lore::revision::LoreRevisionSyncArgs;
 use parking_lot::Mutex;
 
@@ -70,23 +77,32 @@ pub enum Change {
     /// Bring the instance to its branch's tip under a view filter of these rules, which
     /// exclude as `.gitignore` does; empty rules keep everything.
     SetView(String),
-    /// Push the current branch and its revisions to the remote.
-    Push,
+    /// Push the branch of this name and its revisions to the remote; empty for the current one.
+    Push(String),
     /// Push the current branch even where the remote's has moved on, replacing it.
     ForcePush,
     /// Sign in to the instance's remote in the browser.
     LogIn,
     /// Remove every stored identity for the instance's auth service.
     LogOut,
-    /// Create a branch of this name at the parent's latest revision, or at the current revision
-    /// without a parent; the instance moves to it.
-    CreateBranch {
-        name: String,
-        /// The branch to create it from, switched to first; empty for the current branch.
-        parent: String,
+    /// Create a branch of this name at the current revision; the instance moves to it.
+    CreateBranch(String),
+    /// Switch the instance to a branch, at this revision or at its latest when empty.
+    Switch {
+        branch: String,
+        revision: String,
     },
-    /// Switch the instance to the branch of this name.
-    Switch(String),
+    /// Commit the inverse of a revision's changes on the current branch. Where later revisions
+    /// changed the same lines, nothing changes and the request fails.
+    Undo {
+        revision: String,
+        message: String,
+    },
+    /// Archive the branch of this name, here and on the remote.
+    Archive(String),
+    /// Stop anyone from pushing to the branch of this name, or let them again.
+    Protect(String),
+    Unprotect(String),
     /// Merge the branch of this name into the current one, committing when nothing conflicts.
     Merge(String),
     /// Resolve these conflicted paths by keeping the current branch's side.
@@ -101,8 +117,12 @@ pub enum Change {
     AbortMerge,
     /// Lock these paths, relative to the instance's root, on the current branch.
     Lock(Vec<String>),
-    /// Release the locks on these paths, relative to the instance's root, on the current branch.
-    Unlock(Vec<String>),
+    /// Release the locks on these paths, relative to the instance's root, on the branch of this
+    /// name or id; empty for the current one.
+    Unlock {
+        branch: String,
+        paths: Vec<String>,
+    },
     /// Create a local-only repository of this name at the instance's path, which needs no server.
     CreateLocal(String),
     /// Clone the repository at this URL into the instance's path, which must not exist yet.
@@ -113,6 +133,30 @@ pub enum Change {
         /// A view file limiting which folders are cloned; empty for everything.
         view: String,
     },
+    /// Make these changes one after the other, up to the first that fails. Once one of them is
+    /// made the status is read, and a later one's failure is reported beside it.
+    Several(Vec<Change>),
+}
+
+impl Change {
+    /// The changes to make, one after the other.
+    pub fn steps(&self) -> &[Self] {
+        match self {
+            Self::Several(steps) => steps,
+            step => std::slice::from_ref(step),
+        }
+    }
+
+    /// Whether the change can start or end a merge. A merge with conflicts forgets the files
+    /// marked as changed before it, so only a scan lists them.
+    pub fn merges(&self) -> bool {
+        self.steps().iter().any(|step| {
+            matches!(
+                step,
+                Self::Merge(_) | Self::AbortMerge | Self::Sync(_) | Self::ForceSync
+            )
+        })
+    }
 }
 
 /// A call on one repository instance: an optional change, then a status read.
@@ -218,54 +262,18 @@ fn run_request(request: StatusRequest, sink: impl Fn(StatusMessage) + Send + Syn
         sink(StatusMessage::Complete(Err(err.to_string())));
         return;
     }
-    let mut change_globals = globals.clone();
-    if let Change::CreateLocal(_) = &request.change {
-        // Named rather than given a URL, a repository made with only local data needs no server.
-        change_globals.local = 1;
-        if let Err(err) = std::fs::create_dir_all(&request.instance_path) {
-            sink(StatusMessage::Complete(Err(format!(
-                "could not make {}: {err}",
-                request.instance_path
-            ))));
-            return;
-        }
-    }
-    if let Change::CreateBranch { parent, .. } = &request.change
-        && !parent.is_empty()
-        && let Some(switch) = change_command(&request.instance_path, Change::Switch(parent.clone()))
-        && let Err(message) = run_change(change_globals.clone(), switch, &sink)
-    {
-        sink(StatusMessage::Complete(Err(message)));
-        return;
-    }
-    if matches!(request.change, Change::ForceSync | Change::ForcePush) {
-        change_globals.force = 1;
-    }
-    // The sync reads the view's rules from a file, removed once it has.
-    let view = match &request.change {
-        Change::SetView(rules) => {
-            let file = view_file(&request.instance_path);
-            if let Err(err) = std::fs::write(&file, rules) {
-                sink(StatusMessage::Complete(Err(format!(
-                    "could not write the view to {}: {err}",
-                    file.display()
-                ))));
+    for (made, step) in request.change.steps().iter().enumerate() {
+        match run_step(&request.instance_path, globals.clone(), step, &sink) {
+            Ok(()) => {}
+            Err(message) if made == 0 => {
+                sink(StatusMessage::Complete(Err(message)));
                 return;
             }
-            Some(file)
+            Err(message) => {
+                sink(StatusMessage::Warning(message));
+                break;
+            }
         }
-        _ => None,
-    };
-    let changed = match change_command(&request.instance_path, request.change) {
-        Some(command) => run_change(change_globals, command, &sink),
-        None => Ok(()),
-    };
-    if let Some(file) = view {
-        let _ = std::fs::remove_file(file);
-    }
-    if let Err(message) = changed {
-        sink(StatusMessage::Complete(Err(message)));
-        return;
     }
     sink(StatusMessage::User(read_user(globals.clone())));
     sink(StatusMessage::Remote(read_remote_url(globals.clone())));
@@ -287,6 +295,53 @@ fn run_request(request: StatusRequest, sink: impl Fn(StatusMessage) + Send + Syn
     });
     // The call reports its outcome, success or failure, through its `Complete` event.
     run_command(globals, args.into(), Some(callback));
+}
+
+/// Makes one `change` to the instance, and returns the error it ends with.
+fn run_step(
+    instance_path: &str,
+    mut globals: LoreGlobalArgs,
+    change: &Change,
+    sink: &Sink,
+) -> Result<(), String> {
+    match change {
+        Change::CreateLocal(_) => {
+            // Named rather than given a URL, a repository made with only local data needs no
+            // server.
+            globals.local = 1;
+            std::fs::create_dir_all(instance_path)
+                .map_err(|err| format!("could not make {instance_path}: {err}"))?;
+        }
+        Change::ForceSync | Change::ForcePush => globals.force = 1,
+        _ => {}
+    }
+    // The sync reads the view's rules from a file, removed once it has.
+    let view = match change {
+        Change::SetView(rules) => {
+            let file = view_file(instance_path);
+            std::fs::write(&file, rules)
+                .map_err(|err| format!("could not write the view to {}: {err}", file.display()))?;
+            Some(file)
+        }
+        _ => None,
+    };
+    let changed = match change_command(instance_path, change.clone()) {
+        Some(command) => run_change(globals.clone(), command, sink),
+        None => Ok(false),
+    };
+    if let Some(file) = view {
+        let _ = std::fs::remove_file(file);
+    }
+    let in_conflict = changed?;
+    if in_conflict && matches!(change, Change::Undo { .. }) {
+        run_change(globals, LoreRevisionRevertAbortArgs {}.into(), sink)?;
+        return Err(
+            "Later commits changed the same lines, so this commit can't be undone on its own. \
+             Nothing was changed."
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// `path`, relative to the instance's root, as the absolute path the library takes: it resolves
@@ -328,7 +383,7 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
         )
     };
     Some(match change {
-        Change::None => return None,
+        Change::None | Change::Several(_) => return None,
         Change::Stage(list) => LoreFileStageArgs {
             paths: paths(list),
             case_change: 0,
@@ -365,9 +420,36 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
             ..Default::default()
         }
         .into(),
-        Change::Push | Change::ForcePush => LoreBranchPushArgs {
+        Change::Push(branch) => LoreBranchPushArgs {
+            branch: branch.as_str().into(),
+            fast_forward_merge: 0,
+        }
+        .into(),
+        Change::ForcePush => LoreBranchPushArgs {
             branch: LoreString::from(""),
             fast_forward_merge: 0,
+        }
+        .into(),
+        Change::Undo { revision, message } => LoreRevisionRevertArgs {
+            revision: revision.as_str().into(),
+            message: message.as_str().into(),
+            no_commit: 0,
+        }
+        .into(),
+        Change::Archive(branch) => LoreBranchArchiveArgs {
+            branch: branch.as_str().into(),
+            layer: LoreString::from(""),
+            include_layers: 0,
+            link: LoreString::from(""),
+            include_links: 0,
+        }
+        .into(),
+        Change::Protect(branch) => LoreBranchProtectArgs {
+            branch: branch.as_str().into(),
+        }
+        .into(),
+        Change::Unprotect(branch) => LoreBranchUnprotectArgs {
+            branch: branch.as_str().into(),
         }
         .into(),
         // Empty URLs resolve from the instance's remote.
@@ -383,15 +465,15 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
             user_id: LoreString::from(""),
         }
         .into(),
-        Change::CreateBranch { name, .. } => LoreBranchCreateArgs {
+        Change::CreateBranch(name) => LoreBranchCreateArgs {
             branch: name.as_str().into(),
             category: LoreString::from(""),
             id: LoreString::from(""),
         }
         .into(),
-        Change::Switch(name) => LoreBranchSwitchArgs {
-            branch: name.as_str().into(),
-            revision: LoreString::from(""),
+        Change::Switch { branch, revision } => LoreBranchSwitchArgs {
+            branch: branch.as_str().into(),
+            revision: revision.as_str().into(),
             reset: 0,
             bare: 0,
         }
@@ -444,9 +526,12 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
         }
         .into(),
         // With no owner named, the remote releases only what this user may release.
-        Change::Unlock(list) => LoreLockFileReleaseArgs {
+        Change::Unlock {
+            branch,
+            paths: list,
+        } => LoreLockFileReleaseArgs {
             paths: paths(list),
-            branch: LoreString::from(""),
+            branch: branch.as_str().into(),
             owner: LoreString::from(""),
             owner_id: LoreString::from(""),
         }
@@ -454,26 +539,31 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
     })
 }
 
-/// Runs `command` to completion, passing its progress to `sink`, and returns the error its
-/// `Complete` event reports.
-fn run_change(globals: LoreGlobalArgs, command: LoreCommand, sink: &Sink) -> Result<(), String> {
+/// Runs `command` to completion, passing its progress to `sink`. Returns whether it left an undo
+/// in conflict, or the error its `Complete` event reports.
+fn run_change(globals: LoreGlobalArgs, command: LoreCommand, sink: &Sink) -> Result<bool, String> {
     let outcome = Arc::new(Mutex::new(Err(
         "the call ended without reporting".to_owned()
     )));
+    let in_conflict = Arc::new(AtomicBool::new(false));
     let reported = Arc::clone(&outcome);
+    let conflicting = Arc::clone(&in_conflict);
     let sink = Arc::clone(sink);
-    let callback: Box<dyn Fn(&LoreEvent) + Send + Sync> =
-        Box::new(move |event| match StatusMessage::from_event(event) {
+    let callback: Box<dyn Fn(&LoreEvent) + Send + Sync> = Box::new(move |event| {
+        if let LoreEvent::RevertStartEnd(data) = event {
+            conflicting.store(data.has_conflicts != 0, Ordering::Relaxed);
+        }
+        match StatusMessage::from_event(event) {
             Some(StatusMessage::Complete(result)) => *reported.lock() = result,
             Some(message @ StatusMessage::Progress(..)) => sink(message),
             _ => {}
-        });
+        }
+    });
     run_command(globals, command, Some(callback));
-    outcome.lock().clone()
+    let result = outcome.lock().clone();
+    result.map(|()| in_conflict.load(Ordering::Relaxed))
 }
 
-/// The user the instance's remote knows this client as, from the locally stored token, or
-/// `None` when no one is signed in or the call fails.
 /// Where a view's rules are written for the sync that applies them, one file per instance.
 #[lore_macro::test_pub]
 fn view_file(instance_path: &str) -> std::path::PathBuf {
@@ -503,6 +593,8 @@ fn read_remote_url(globals: LoreGlobalArgs) -> Option<String> {
     url.lock().take()
 }
 
+/// The user the instance's remote knows this client as, from the locally stored token, or
+/// `None` when no one is signed in or the call fails.
 fn read_user(globals: LoreGlobalArgs) -> Option<User> {
     let user = Arc::new(Mutex::new(None));
     let found = Arc::clone(&user);

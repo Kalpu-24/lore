@@ -36,7 +36,7 @@ use crate::worker::spawn_status;
 const COLUMN_WIDTH: f32 = 840.0;
 /// The height of a repository's row, the space around what it holds, and the width of its state.
 const CARD_HEIGHT: f32 = 70.0;
-const CARD_MARGIN: egui::Vec2 = egui::vec2(26.0, 15.0);
+const CARD_MARGIN: egui::Vec2 = egui::vec2(12.0, 15.0);
 const STATE_WIDTH: f32 = 108.0;
 /// The height of the search field and the buttons beside it.
 const TOOL_HEIGHT: f32 = 34.0;
@@ -174,15 +174,15 @@ pub fn card_state(status: &StatusModel) -> Option<(Icon, String, egui::Color32)>
     let (icon, text, colour) = remote_state(status)?;
     let revision = status.revision.as_ref()?;
     if revision.pending_merge.is_some() {
-        return state(Icon::Branch, "Merging", theme::WARNING);
+        return state(Icon::Merge, "Merging", theme::WARNING);
     }
     if status.local_only() || revision.remote == RemoteState::InSync {
         match status.changed() {
             0 => {}
-            1 => return state(Icon::Pencil, "1 change", theme::ACCENT_TEXT),
+            1 => return state(Icon::Pencil, "1 change", theme::WARNING),
             changed => {
                 let text = format!("{changed} changes");
-                return state(Icon::Pencil, &text, theme::ACCENT_TEXT);
+                return state(Icon::Pencil, &text, theme::WARNING);
             }
         }
     }
@@ -198,8 +198,8 @@ pub fn remote_state(status: &StatusModel) -> Option<(Icon, &'static str, egui::C
     }
     Some(match revision.remote {
         RemoteState::InSync => (Icon::CloudCheck, "Synced", theme::ADDED),
-        RemoteState::Ahead => (Icon::Up, "Ahead", theme::ACCENT_TEXT),
-        RemoteState::Behind => (Icon::Down, "Behind", theme::ACCENT_TEXT),
+        RemoteState::Ahead => (Icon::Up, "Ahead", theme::TEXT_SOFT),
+        RemoteState::Behind => (Icon::Down, "Behind", theme::TEXT_SOFT),
         RemoteState::Diverged => (Icon::UpDown, "Diverged", theme::WARNING),
         RemoteState::NoBranch => (Icon::Cloud, "Not pushed", theme::TEXT_WEAK),
         RemoteState::Unauthorized => (Icon::Lock, "Signed out", theme::WARNING),
@@ -252,19 +252,6 @@ fn path_field(
     ui.add_space(6.0);
 }
 
-/// A dialog's buttons: the one that does what the dialog is for, and Cancel. Returns whether each
-/// was pressed.
-fn dialog_buttons(ui: &mut egui::Ui, label: &str, ready: bool) -> (bool, bool) {
-    ui.add_space(6.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-        let size = egui::vec2(0.0, 30.0);
-        let done = theme::primary(ui, label.to_owned(), ready, size).clicked();
-        let cancel = egui::Button::new("Cancel").min_size(size);
-        (done, ui.add(cancel).clicked())
-    })
-    .inner
-}
-
 /// A repository's row in a list: an icon, its name over its branch if it has one and a line of
 /// detail, and what `trailing` draws from the right. The whole row is a button.
 fn card_row(
@@ -302,38 +289,33 @@ fn card_row(
             ui.add(egui::Label::new(theme::semibold(name, 13.5)).truncate());
             ui.horizontal(|ui| {
                 let detail = if let Some(branch) = branch {
-                    Icon::Branch.show(ui, 11.0, theme::TEXT_WEAK);
-                    format!("{branch} · {detail}")
+                    Icon::Branch.show(ui, 13.0, theme::TEXT_WEAK);
+                    format!("{branch}, {detail}")
                 } else {
                     detail.to_owned()
                 };
-                let detail = egui::RichText::new(detail).monospace().size(11.0).weak();
-                ui.add(egui::Label::new(detail).truncate());
+                theme::line(ui, detail, theme::TEXT_WEAK);
             });
         });
     });
     response
 }
 
-/// A bordered list of the rows `row` draws for each of `indexes`, with a line between them.
+/// The rows `row` draws for each of `indexes`, with a line between them.
 fn card_list(ui: &mut egui::Ui, indexes: &[usize], mut row: impl FnMut(&mut egui::Ui, usize)) {
-    egui::Frame::new()
-        .fill(theme::FIELD)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER))
-        .corner_radius(8)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (position, &index) in indexes.iter().enumerate() {
-                if position > 0 {
-                    ui.painter().hline(
-                        ui.max_rect().x_range(),
-                        ui.cursor().top(),
-                        egui::Stroke::new(1.0, theme::BORDER),
-                    );
-                }
-                ui.push_id(index, |ui| row(ui, index));
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (position, &index) in indexes.iter().enumerate() {
+            if position > 0 {
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.cursor().top(),
+                    egui::Stroke::new(1.0, theme::BORDER),
+                );
             }
-        });
+            ui.push_id(index, |ui| row(ui, index));
+        }
+    });
 }
 
 /// The text shown where a list would be empty.
@@ -637,7 +619,7 @@ impl HomeState {
                 .as_ref()
                 .filter(|_| !card.missing)
                 .map(|revision| revision.branch.as_str());
-            let row = card_row(ui, Icon::Folder, folder_name(path), branch, path, |ui| {
+            let row = card_row(ui, Icon::Box, folder_name(path), branch, path, |ui| {
                 let more = theme::icon_button(ui, Icon::More, "More");
                 ui.add_space(6.0);
                 egui::Popup::menu(&more).show(|ui| {
@@ -820,7 +802,7 @@ impl HomeState {
             Err(_) => {}
         }
         let ready = checked.is_ok() && !self.new_location.trim().is_empty();
-        let (done, cancelled) = dialog_buttons(ui, "Create", ready);
+        let (done, cancelled) = theme::dialog_buttons(ui, "Create", ready);
         if !done {
             return (None, cancelled);
         }
@@ -845,7 +827,7 @@ impl HomeState {
         ui.add_space(8.0);
         text_field(ui, "Name", "Team", &mut self.remote_name);
         text_field(ui, "URL", "lores://lore.example.com", &mut self.remote_url);
-        let (done, cancelled) = dialog_buttons(ui, "Add remote", true);
+        let (done, cancelled) = theme::dialog_buttons(ui, "Add remote", true);
         if !done {
             return cancelled;
         }
@@ -903,7 +885,7 @@ impl HomeState {
             );
         });
         let ready = !self.clone_parent.trim().is_empty();
-        let (done, cancelled) = dialog_buttons(ui, "Clone", ready);
+        let (done, cancelled) = theme::dialog_buttons(ui, "Clone", ready);
         if !done {
             return (None, cancelled);
         }

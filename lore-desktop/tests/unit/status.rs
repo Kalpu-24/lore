@@ -177,12 +177,21 @@ fn only_an_empty_remote_url_is_local_only() {
 }
 
 #[test]
-fn begin_replaces_the_last_status() {
+fn a_status_replaces_the_last_one_once_it_is_read_whole() {
     let mut model = finished(&[("a", Section::Unstaged)]);
+
+    // A read that fails halfway leaves the last status, and nothing of itself.
+    model.start();
+    model.apply(StatusMessage::Begin);
+    model.apply(file("b", Section::Unstaged));
+    assert_eq!(paths(&model, Section::Unstaged), ["a"]);
+    model.apply(StatusMessage::Complete(Err("offline".to_owned())));
+    assert_eq!(paths(&model, Section::Unstaged), ["a"]);
 
     model.start();
     model.apply(StatusMessage::Begin);
-
+    model.apply(file("c", Section::Staged));
+    model.apply(StatusMessage::Complete(Ok(())));
     assert!(model.files(Section::Unstaged).is_empty());
-    assert!(model.revision.is_none());
+    assert_eq!(paths(&model, Section::Staged), ["c"]);
 }

@@ -146,6 +146,17 @@ fn a_clone_starts_from_a_branch_name_hash_or_specifier() {
 }
 
 #[test]
+fn a_change_that_can_touch_a_merge_says_so_wherever_it_comes() {
+    assert!(Change::Merge("art".to_owned()).merges());
+    assert!(Change::AbortMerge.merges());
+    assert!(Change::Sync(String::new()).merges());
+    let steps = vec![Change::Push(String::new()), Change::ForceSync];
+    assert!(Change::Several(steps).merges());
+    assert!(!Change::Push(String::new()).merges());
+    assert!(!Change::None.merges());
+}
+
+#[test]
 fn status_alone_runs_no_change() {
     assert!(change_command("/work/game", Change::None).is_none());
 }

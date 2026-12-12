@@ -20,4 +20,5 @@ pub mod locks;
 pub mod notify;
 pub mod status;
 pub mod theme;
+pub mod words;
 pub mod worker;

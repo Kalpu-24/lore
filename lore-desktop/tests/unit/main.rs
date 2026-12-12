@@ -13,4 +13,5 @@ mod library;
 mod locks;
 mod notify;
 mod status;
+mod words;
 mod worker;

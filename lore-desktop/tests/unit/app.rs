@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashSet;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -7,12 +8,18 @@ use eframe::egui;
 use lore::interface::LoreFileAction;
 use lore_base::test_util::TempDir;
 use lore_desktop::app::LoreDesktop;
+use lore_desktop::branches::BranchMessage;
+use lore_desktop::branches::BranchRow;
+use lore_desktop::conflict::ConflictEditor;
 use lore_desktop::files::read_preview;
 use lore_desktop::history::HistoryMessage;
 use lore_desktop::history::RevisionRow;
+use lore_desktop::instance::OpenFile;
 use lore_desktop::instance::View;
 use lore_desktop::library::Library;
 use lore_desktop::status::FileRow;
+use lore_desktop::status::RemoteState;
+use lore_desktop::status::RevisionSummary;
 use lore_desktop::status::Section;
 use lore_desktop::status::StatusMessage;
 
@@ -38,6 +45,8 @@ fn window_with(rows: usize) -> LoreDesktop {
         }));
     }
     status.apply(StatusMessage::Complete(Ok(())));
+    let tab = &mut app.tabs[0];
+    tab.tree.set_changes(tab.status.files(Section::Unstaged));
     app
 }
 
@@ -155,15 +164,18 @@ fn the_files_view_draws_its_tree_and_a_markdown_preview() {
     let tab = &mut app.tabs[0];
     tab.view = View::Files;
     tab.tree.open(&root);
-    tab.tree.set_changes(&[]);
-    tab.tree.selected = Some("README.md".to_owned());
-    tab.preview = Some(read_preview(&readme));
+    tab.browser.show(&tab.tree, "");
+    tab.browsed = Some(OpenFile {
+        path: "README.md".to_owned(),
+        preview: read_preview(&readme),
+        written: None,
+    });
     for source in [false, true] {
         app.tabs[0].markdown_source = source;
         let (shapes, _) = draw(&mut app, 1);
         assert!(shapes > 0);
     }
-    assert_eq!(app.tabs[0].tree.rows.len(), 1);
+    assert_eq!(app.tabs[0].browser.entries.len(), 1);
 }
 
 #[test]
@@ -183,28 +195,92 @@ fn status_draws_only_the_rows_in_view() {
 
 #[test]
 fn every_view_draws_with_a_merge_in_conflict_and_commits_to_list() {
-    let mut app = window_with(3);
+    let dir = TempDir::new("desktop-views-");
+    let marked_up = "top\n<<<<<<< ours\nred\n=======\nblue\n>>>>>>> theirs\nbottom\n";
+    std::fs::write(dir.child("door.txt"), marked_up).unwrap();
+    let root = dir.path().to_str().unwrap().to_owned();
+    let mut app = LoreDesktop::new(vec![root.clone()], None);
     let tab = &mut app.tabs[0];
-    tab.status.apply(StatusMessage::File(FileRow {
-        path: "door.txt".to_owned(),
-        from_path: None,
-        action: LoreFileAction::Keep,
-        size: 1,
-        section: Section::Unmerged,
-        folder: false,
-        resolved: false,
+    let status = &mut tab.status;
+    status.start();
+    status.apply(StatusMessage::Begin);
+    status.apply(StatusMessage::Revision(RevisionSummary {
+        repository: String::new(),
+        branch: "main".to_owned(),
+        revision_number: 3,
+        revision: "merge".to_owned(),
+        local: "merge".to_owned(),
+        pushed: Some("base".to_owned()),
+        remote: RemoteState::Ahead,
+        pending_merge: Some("art".to_owned()),
     }));
-    let latest = &mut tab.latest;
-    latest.start();
-    for number in [2, 1] {
-        latest.apply(HistoryMessage::Revision(RevisionRow {
-            number,
+    for (path, section) in [
+        ("door.txt", Section::Unmerged),
+        ("Maps/a.umap", Section::Staged),
+        ("b.txt", Section::Unstaged),
+    ] {
+        status.apply(StatusMessage::File(FileRow {
+            path: path.to_owned(),
+            from_path: None,
+            action: LoreFileAction::Keep,
+            size: 1,
+            section,
+            folder: false,
+            resolved: false,
+        }));
+    }
+    status.apply(StatusMessage::Complete(Ok(())));
+    tab.tree.open(&root);
+    tab.tree.set_changes(
+        Section::ALL
+            .into_iter()
+            .flat_map(|section| tab.status.files(section)),
+    );
+    tab.conflict = Some(ConflictEditor::open(dir.path(), "door.txt"));
+
+    // A merge of `art`, which left `main` at `base`.
+    tab.history.start();
+    for (revision, parents, branch) in [
+        ("merge", &["base", "art"] as &[&str], "main-id"),
+        ("art", &["base"], "art-id"),
+        ("base", &[], "main-id"),
+    ] {
+        tab.history.apply(HistoryMessage::Revision(RevisionRow {
+            revision: revision.to_owned(),
+            parents: paths(parents),
+            branch: branch.to_owned(),
             ..Default::default()
         }));
-        latest.apply(HistoryMessage::Message("Fix the door".to_owned()));
+        tab.history
+            .apply(HistoryMessage::Message("Fix the door".to_owned()));
     }
-    latest.apply(HistoryMessage::Complete(Ok(())));
+    tab.history.apply(HistoryMessage::Complete(Ok(())));
+    tab.branches.start();
+    for (name, latest) in [("main", "merge"), ("art", "art")] {
+        tab.branches.apply(BranchMessage::Branch(BranchRow {
+            name: name.to_owned(),
+            id: format!("{name}-id"),
+            current: name == "main",
+            default: name == "main",
+            local: Some(latest.to_owned()),
+            ..Default::default()
+        }));
+    }
+    tab.branches.apply(BranchMessage::Complete(Ok(())));
+    tab.relist();
+    assert_eq!(tab.lists.latest.rows, [0, 1, 2]);
+    // The commit merged in is the remote's to get too, but the branch's own line counts.
+    assert_eq!(tab.lists.unpushed, HashSet::from(["merge".to_owned()]));
+    assert_eq!(tab.lists.to_sync, 0);
+    assert_eq!(tab.lists.apart.get("art"), Some(&(0, 1)));
+
+    // Back at an older version, the branch's own commits are there to sync to.
+    tab.status.revision.as_mut().unwrap().revision = "base".to_owned();
+    tab.relist();
+    assert_eq!(tab.lists.to_sync, 1);
+
     for view in [
+        View::Home,
         View::Files,
         View::History,
         View::Branches,

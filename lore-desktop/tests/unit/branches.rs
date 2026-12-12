@@ -7,17 +7,20 @@ use lore_desktop::branches::CONFLICTS_SHOWN;
 use lore_desktop::branches::MergeCheck;
 use lore_desktop::branches::MergeCheckMessage;
 use lore_desktop::branches::check_branch_name;
-use lore_desktop::instance::merge_check_summary;
 use lore_desktop::status::Progress;
 
+/// The copy of a branch that the instance holds, or that the remote does.
 fn branch(name: &str, remote: bool, current: bool) -> BranchMessage {
+    let place = if remote { "remote" } else { "local" };
+    let latest = format!("{place} {name}");
     BranchMessage::Branch(BranchRow {
         name: name.to_owned(),
-        id: String::new(),
-        remote,
+        id: format!("{name}-id"),
         current,
-        default: false,
-        latest: String::new(),
+        default: name == "main",
+        local: (!remote).then(|| latest.clone()),
+        remote: remote.then_some(latest),
+        ..BranchRow::default()
     })
 }
 
@@ -35,7 +38,15 @@ fn listed(names: &[&str]) -> BranchModel {
 #[test]
 fn a_branch_held_locally_and_remotely_is_named_once() {
     let model = listed(&["main", "feature"]);
-    assert_eq!(model.names().collect::<Vec<_>>(), ["feature", "main"]);
+    assert_eq!(model.names().collect::<Vec<_>>(), ["main", "feature"]);
+    let main = model.named("main").unwrap();
+    assert_eq!(main.local.as_deref(), Some("local main"));
+    assert_eq!(main.remote.as_deref(), Some("remote main"));
+    // The instance's own copy is the one shown.
+    assert_eq!(main.latest(), "local main");
+    assert_eq!(model.name_of("feature-id").as_deref(), Some("feature"));
+    assert_eq!(model.place_of("feature-id"), Some(1));
+    assert_eq!(model.name_of("gone"), None);
 }
 
 #[test]
@@ -66,13 +77,13 @@ fn a_merge_check_counts_changes_and_names_the_first_conflicts() {
         progress: Progress::Running,
         ..MergeCheck::default()
     };
-    assert_eq!(merge_check_summary(&check), "Checking for conflicts…");
+    assert_eq!(check.summary(), "Checking for conflicts…");
     for _ in 0..3 {
         check.apply(MergeCheckMessage::Change);
     }
     check.apply(MergeCheckMessage::Complete(Ok(())));
     assert_eq!(check.conflict_count, 0);
-    assert!(merge_check_summary(&check).contains("no conflicts"));
+    assert_eq!(check.summary(), "It changes 3 files, with no conflicts.");
 
     let mut check = MergeCheck::default();
     for index in 0..CONFLICTS_SHOWN + 2 {
@@ -81,52 +92,50 @@ fn a_merge_check_counts_changes_and_names_the_first_conflicts() {
     check.apply(MergeCheckMessage::Complete(Ok(())));
     assert_eq!(check.conflict_count, CONFLICTS_SHOWN + 2);
     assert_eq!(check.conflicts.len(), CONFLICTS_SHOWN);
-    assert!(merge_check_summary(&check).ends_with("and 2 more"));
+    let summary = check.summary();
+    assert!(
+        summary.starts_with("It leaves 12 files in conflict"),
+        "{summary}"
+    );
+    assert!(summary.ends_with("and 2 more"), "{summary}");
 }
 
 #[test]
-fn branches_sort_by_name_with_the_local_copy_first() {
+fn the_current_branch_and_the_default_one_come_before_the_rest() {
     let mut model = BranchModel::default();
     model.start();
     for message in [
         branch("main", true, false),
-        branch("feature", false, false),
-        branch("main", false, true),
+        branch("feature", true, false),
+        branch("art", true, false),
+        branch("feature", false, true),
     ] {
         model.apply(message);
     }
     model.apply(BranchMessage::Complete(Ok(())));
-
-    let rows: Vec<_> = model
-        .rows
-        .iter()
-        .map(|row| (row.name.as_str(), row.remote, row.current))
-        .collect();
     assert_eq!(
-        rows,
-        [
-            ("feature", false, false),
-            ("main", false, true),
-            ("main", true, false),
-        ]
+        model.names().collect::<Vec<_>>(),
+        ["feature", "main", "art"]
     );
+    assert!(model.rows[0].current);
     assert_eq!(model.progress, Progress::Done);
 }
 
 #[test]
-fn a_new_list_clears_the_selection() {
-    let mut model = BranchModel::default();
+fn a_new_list_keeps_the_last_one_and_the_selection_until_it_succeeds() {
+    let mut model = listed(&["main", "art"]);
+    model.selected = Some("art".to_owned());
+
+    model.start();
+    model.apply(branch("main", false, true));
+    assert!(model.selected_row().is_some());
+    model.apply(BranchMessage::Complete(Err("offline".to_owned())));
+    assert!(matches!(model.progress, Progress::Failed(_)));
+    assert_eq!(model.rows.len(), 2);
+
     model.start();
     model.apply(branch("main", false, true));
     model.apply(BranchMessage::Complete(Ok(())));
-    model.selected = Some(0);
-    assert_eq!(
-        model.selected_row().map(|row| row.name.as_str()),
-        Some("main")
-    );
-
-    model.start();
+    // The selected branch is gone.
     assert!(model.selected_row().is_none());
-    model.apply(BranchMessage::Complete(Err("offline".to_owned())));
-    assert!(matches!(model.progress, Progress::Failed(_)));
 }

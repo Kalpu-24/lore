@@ -187,6 +187,33 @@ impl ConflictEditor {
         Ok(())
     }
 
+    /// Up to `count` lines of the text before the conflict at `index` and as many after it, none of
+    /// them of another conflict.
+    pub fn around(&self, index: usize, count: usize) -> (&str, &str) {
+        let Content::Text {
+            result, conflicts, ..
+        } = &self.content
+        else {
+            return ("", "");
+        };
+        let Some(conflict) = conflicts.get(index) else {
+            return ("", "");
+        };
+        let from = index.checked_sub(1).map_or(0, |at| conflicts[at].span.end);
+        let to = conflicts
+            .get(index + 1)
+            .map_or(result.len(), |next| next.span.start);
+        let before = &result[from..conflict.span.start];
+        let after = &result[conflict.span.end..to];
+        let skipped: usize = {
+            let lines: Vec<&str> = before.split_inclusive('\n').collect();
+            let skipped = lines.len().saturating_sub(count);
+            lines[..skipped].iter().map(|line| line.len()).sum()
+        };
+        let kept: usize = after.split_inclusive('\n').take(count).map(str::len).sum();
+        (&before[skipped..], &after[..kept])
+    }
+
     /// How many conflicts are still marked up; none for a file picked by side.
     pub fn remaining(&self) -> usize {
         match &self.content {

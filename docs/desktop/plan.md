@@ -172,18 +172,40 @@ million-row lists, and one native binary. In build order, foundations first:
       `Merge <source> into <target>`, each side named by the branch its parent was committed on
       (from the revision's `branch` metadata and the branch list), or by its revision where that
       branch isn't listed.
-- [x] Look and layout: one sidebar and a rail of views, in a quiet look of our own. `theme.rs` holds the look: near-black greys, one muted blue accent, the system's
-      interface font on Windows (Segoe UI; macOS and Linux keep egui's until a font is bundled),
-      and rounded outlines. `icon.rs` draws every icon as single-colour lines, so none is an emoji
-      or a font's glyph. A one-row header holds the way back to the repositories, the
-      branch switcher as wide as the sidebar, the state against the remote, a Custom view button
-      when the view leaves paths out, Sync, Push, and a menu holding Refresh, Scan, Edit view, the
-      forced changes and sign in or out. A rail down the left edge holds the views: Files,
-      Revisions, Branches, Locks, and Conflicts with their count while a merge left some. Files
-      keeps the tree, its search and the commit message in one sidebar (a quarter of the window by
-      default, resizable up to half), and beside it the selected file or, with none, the branch's
-      last 20 commits, which open in Revisions. Conflicts lists its files in the same sidebar, with
-      the conflict editor beside it. Merges in progress show as a banner.
+- [x] Look and layout: a quiet look of our own, without boxes, with thin dividers between the parts
+      of a page. Designed first as seven screens in Stitch, which the owner approved. This item
+      describes the client as it is; where an item above names another place for something, this
+      one holds.
+      - `theme.rs` holds the look: near-black greys, off-white for the one main button of a page,
+        the system's interface font on Windows (Segoe UI; macOS and Linux keep egui's until a font
+        is bundled). `icon.rs` draws every icon as single-colour lines, so none is an emoji or a
+        font's glyph. Each branch keeps one colour on every page.
+      - `instance/frame.rs`: the navigation on the left holds the repository's name with its menu,
+        the pages, the state against the remote, and Settings (edit view, sign in or out). The
+        header holds the branch switcher, Search, Sync and Push with their counts, and a menu of
+        Refresh, Scan and the forced changes. A merge under way shows as a strip under it.
+      - Home (`changes.rs`): the changed files as a list or in folders, the commit message with
+        Commit and Commit and push, and the latest commits with their graph. A file opens beside
+        the list, which gives way to its names alone.
+      - Files (`files.rs`): one folder of the working tree at a time, with each file's last commit,
+        who made it and its size. A file selected shows its preview, lock and last commits.
+      - History (`history.rs`): the commits of every branch in one graph, newest first. The client
+        reads up to 500 commits of the current branch, and up to 200 of each of 40 others. A commit
+        shows its files, Go to this version, New branch from here and Undo this commit.
+      - Branches (`branches.rs`): how many commits each branch and the default one hold apart, and
+        for the one selected, its actions and the commits the default branch lacks.
+      - Conflicts (`conflicts.rs`): the files to settle and those settled, and one conflict at a
+        time with both sides over the result.
+      - Locks (`locks.rs`): the locks of every branch, yours apart from the others'.
+      - Search (`finder.rs`): files, branches and commits by name, from any page.
+
+      Starting a merge that conflicts, or cancelling one, makes the library forget which files were
+      marked as changed before it, though the files stay as they were on disk, so the client scans
+      after either. Windows gives no cheap way to tell a file that is not downloaded, so Files
+      doesn't mark them. Checked by hand against a local `loreserver`, at the default and the
+      smallest window: each page, a commit, push, undo, an older version and back, a merge settled
+      by side, by hand and for all files, protecting and archiving a branch, locking and unlocking.
+      Not checked: what needs a signed-in user.
 - [ ] Installers per platform, and updates. Waiting on the owner's choices, as each one
       publishes something or needs credentials: where releases are hosted (the fork's GitHub
       Releases, or elsewhere), whether builds are signed (an Authenticode certificate on Windows,

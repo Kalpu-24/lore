@@ -35,7 +35,8 @@ fn main() -> ExitCode {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Lore")
-            .with_inner_size([960.0, 640.0]),
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
     let result = eframe::run_native(

@@ -6,55 +6,49 @@ use lore_desktop::diff::DIFF_CAP;
 use lore_desktop::diff::DiffMessage;
 use lore_desktop::diff::DiffModel;
 use lore_desktop::diff::RowKind;
-use lore_desktop::diff::side_by_side;
+use lore_desktop::diff::rows;
 use lore_desktop::status::Progress;
 use lore_revision::file::diff::LoreFileDiffEventData;
 
-/// A side's line: its number and text.
-type Line = Option<(u32, String)>;
-
-/// Each row as (kind, old line, new line).
-fn layout(patch: &str) -> Vec<(RowKind, Line, Line)> {
-    side_by_side(patch)
+/// Each row as (kind, number, text).
+fn layout(patch: &str) -> Vec<(RowKind, u32, String)> {
+    rows(patch)
         .into_iter()
-        .map(|row| (row.kind, row.old, row.new))
+        .map(|row| (row.kind, row.number, row.text))
         .collect()
 }
 
-fn line(number: u32, text: &str) -> Line {
-    Some((number, text.to_owned()))
+fn row(kind: RowKind, number: u32, text: &str) -> (RowKind, u32, String) {
+    (kind, number, text.to_owned())
 }
 
 #[test]
-fn removed_and_added_runs_pair_up_as_changed_lines() {
+fn lines_take_their_numbers_from_the_file_that_holds_them() {
     let patch = "\
 --- a.txt
 +++ a.txt
-@@ -3,4 +3,4 @@
+@@ -3,4 +3,3 @@
  keep
 -old one
 -old two
--old three
 +new one
-+new two
  tail
 ";
     assert_eq!(
         layout(patch),
         [
-            (RowKind::Hunk, None, None),
-            (RowKind::Context, line(3, "keep"), line(3, "keep")),
-            (RowKind::Changed, line(4, "old one"), line(4, "new one")),
-            (RowKind::Changed, line(5, "old two"), line(5, "new two")),
-            // What is left of the longer run stands alone.
-            (RowKind::Removed, line(6, "old three"), None),
-            (RowKind::Context, line(7, "tail"), line(6, "tail")),
+            row(RowKind::Gap(2), 0, ""),
+            row(RowKind::Context, 3, "keep"),
+            row(RowKind::Removed, 4, "old one"),
+            row(RowKind::Removed, 5, "old two"),
+            row(RowKind::Added, 4, "new one"),
+            row(RowKind::Context, 5, "tail"),
         ]
     );
 }
 
 #[test]
-fn additions_alone_and_a_second_hunk_restart_the_numbers() {
+fn the_lines_left_out_between_hunks_are_counted() {
     let patch = "\
 @@ -1,1 +1,2 @@
  a
@@ -67,40 +61,34 @@ fn additions_alone_and_a_second_hunk_restart_the_numbers() {
     assert_eq!(
         layout(patch),
         [
-            (RowKind::Hunk, None, None),
-            (RowKind::Context, line(1, "a"), line(1, "a")),
-            (RowKind::Added, None, line(2, "b")),
-            (RowKind::Hunk, None, None),
-            (RowKind::Removed, line(10, "x"), None),
-            (RowKind::Context, line(11, "y"), line(11, "y")),
+            row(RowKind::Context, 1, "a"),
+            row(RowKind::Added, 2, "b"),
+            row(RowKind::Gap(8), 0, ""),
+            row(RowKind::Removed, 10, "x"),
+            row(RowKind::Context, 11, "y"),
         ]
+    );
+    // A new file, and one emptied, leave nothing out.
+    assert_eq!(layout("@@ -0,0 +1 @@\n+a\n"), [row(RowKind::Added, 1, "a")]);
+    assert_eq!(
+        layout("@@ -1 +0,0 @@\n-a\n"),
+        [row(RowKind::Removed, 1, "a")]
     );
 }
 
 #[test]
 fn text_outside_hunks_is_a_note_and_headers_are_dropped() {
-    let rows = side_by_side("move from a.bin\nmove to b.bin\nBinary files differ\n");
-    let notes: Vec<_> = rows
-        .iter()
-        .map(|row| (row.kind, row.text.as_str()))
-        .collect();
     assert_eq!(
-        notes,
+        layout("move from a.bin\nmove to b.bin\nBinary files differ\n"),
         [
-            (RowKind::Note, "move from a.bin"),
-            (RowKind::Note, "move to b.bin"),
-            (RowKind::Note, "Binary files differ"),
+            row(RowKind::Note, 0, "move from a.bin"),
+            row(RowKind::Note, 0, "move to b.bin"),
+            row(RowKind::Note, 0, "Binary files differ"),
         ]
     );
-    assert!(side_by_side("--- a\n+++ b\n").is_empty());
+    assert!(rows("--- a\n+++ b\n").is_empty());
     // A blank context line keeps its leading space, so it is a line of both files.
-    assert_eq!(
-        layout("@@ -1 +1 @@\n \n"),
-        [
-            (RowKind::Hunk, None, None),
-            (RowKind::Context, line(1, ""), line(1, "")),
-        ]
-    );
+    assert_eq!(layout("@@ -1 +1 @@\n \n"), [row(RowKind::Context, 1, "")]);
 }
 
 fn file_diff(patch: &str) -> LoreEvent {
@@ -125,7 +113,7 @@ fn a_patch_past_the_cap_is_cut_at_a_character_and_marked() {
     assert!(kept.len() <= DIFF_CAP);
     assert!(patch.starts_with(&kept));
 
-    let mut model = DiffModel::start("a.txt".to_owned(), String::new());
+    let mut model = DiffModel::start("a.txt", "", "");
     model.apply(DiffMessage::Patch(kept, true));
     model.apply(DiffMessage::Complete(Ok(())));
     assert!(model.cut);
@@ -139,4 +127,25 @@ fn a_patch_within_the_cap_is_kept_whole() {
         DiffMessage::from_event(&file_diff(patch)),
         Some(DiffMessage::Patch(patch.to_owned(), false))
     );
+}
+
+#[test]
+fn a_diff_read_again_keeps_its_rows_until_the_new_ones_come() {
+    let patch = |patch: &str| DiffMessage::Patch(patch.to_owned(), false);
+    let mut model = DiffModel::start("a.txt", "", "");
+    model.apply(patch("@@ -1 +1,2 @@\n-a\n+b\n+c\n"));
+    model.apply(DiffMessage::Complete(Ok(())));
+    assert_eq!((model.added, model.removed), (2, 1));
+
+    model.read_again();
+    assert_eq!(model.progress, Progress::Running);
+    assert_eq!(model.rows.len(), 3);
+    model.apply(patch("@@ -1 +1 @@\n-a\n+d\n"));
+    assert_eq!((model.added, model.removed), (1, 1));
+    assert_eq!(model.rows.len(), 2);
+
+    // A file with no change left reports no patch.
+    model.read_again();
+    model.apply(DiffMessage::Complete(Ok(())));
+    assert!(model.rows.is_empty());
 }

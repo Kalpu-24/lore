@@ -4,17 +4,19 @@ use std::sync::Arc;
 
 use lore::interface::LoreFileAction;
 use lore_base::test_util::TempDir;
+use lore_desktop::files::Browser;
 use lore_desktop::files::FileTree;
 use lore_desktop::files::IgnoreFile;
+use lore_desktop::files::Mark;
 use lore_desktop::files::PREVIEW_CAP;
 use lore_desktop::files::Preview;
 use lore_desktop::files::Staged;
 use lore_desktop::files::TextPreview;
-use lore_desktop::files::TreeMode;
 use lore_desktop::files::add_ignore_rule;
 use lore_desktop::files::find_files;
 use lore_desktop::files::name_matches;
 use lore_desktop::files::read_preview;
+use lore_desktop::files::split_path;
 use lore_desktop::status::FileRow;
 use lore_desktop::status::Section;
 
@@ -56,28 +58,41 @@ fn working_tree() -> TempDir {
     dir
 }
 
-/// The tree's rows as `(depth, name, mark letter or folder dot)`.
-fn rows(tree: &FileTree) -> Vec<(usize, String, &'static str)> {
+/// The letter that stands for a mark in these tests.
+fn letter(mark: Option<Mark>) -> &'static str {
+    match mark {
+        None => "",
+        Some(mark) if mark.conflict => "!",
+        Some(mark) => match mark.action {
+            LoreFileAction::Add => "A",
+            LoreFileAction::Delete => "D",
+            _ => "M",
+        },
+    }
+}
+
+/// The tree's rows as `(depth, name, mark)`.
+fn rows(tree: &FileTree) -> Vec<(usize, &str, &'static str)> {
     tree.rows
         .iter()
-        .map(|row| {
-            let mark = match (row.mark, row.holds_changes) {
-                (Some(mark), _) if mark.conflict => "!",
-                (Some(mark), _) => match mark.action {
-                    LoreFileAction::Add => "A",
-                    LoreFileAction::Delete => "D",
-                    _ => "M",
-                },
-                (None, true) => "●",
-                (None, false) => "",
-            };
-            (row.depth, row.name().to_owned(), mark)
-        })
+        .map(|row| (row.depth, split_path(&row.path).0, letter(row.mark)))
         .collect()
 }
 
-fn row(depth: usize, name: &str, mark: &'static str) -> (usize, String, &'static str) {
-    (depth, name.to_owned(), mark)
+/// The entries of the folder browsed as `(path, mark)`, with a dot for a folder that holds
+/// changes but is none itself.
+fn entries(browser: &Browser) -> Vec<(&str, &'static str)> {
+    browser
+        .entries
+        .iter()
+        .map(|entry| {
+            let mark = match letter(entry.mark) {
+                "" if entry.holds_changes => "●",
+                letter => letter,
+            };
+            (entry.path.as_str(), mark)
+        })
+        .collect()
 }
 
 fn changes() -> Vec<FileRow> {
@@ -93,63 +108,77 @@ fn changes() -> Vec<FileRow> {
 }
 
 #[test]
-fn the_tree_marks_changes_and_keeps_files_deleted_from_disk() {
+fn a_folder_lists_what_is_on_disk_and_the_changes_that_are_not() {
     let dir = working_tree();
     let mut tree = FileTree::default();
     tree.open(dir.path().to_str().unwrap());
     tree.set_changes(&changes());
-    // Folders come first, a folder holding a change has a dot, and `.lore` is left out.
+    let mut browser = Browser::default();
+    browser.show(&tree, "");
+    // Folders come first, and `.lore` is left out.
     assert_eq!(
-        rows(&tree),
+        entries(&browser),
+        [("a", "●"), ("b", ""), ("c", "●"), ("top.txt", "")]
+    );
+    assert_eq!(browser.entries[3].size, 4);
+
+    browser.show(&tree, "a");
+    assert_eq!(
+        entries(&browser),
         [
-            row(0, "a", "●"),
-            row(0, "b", ""),
-            row(0, "c", "●"),
-            row(0, "top.txt", "")
+            ("a/old", "D"),
+            ("a/gone.txt", "D"),
+            ("a/one.txt", "M"),
+            ("a/two.txt", "")
         ]
     );
-    tree.toggle("a");
-    tree.toggle("c");
-    tree.toggle("c/d");
-    assert_eq!(
-        rows(&tree),
-        [
-            row(0, "a", "●"),
-            row(1, "old", "D"),
-            row(1, "gone.txt", "D"),
-            row(1, "one.txt", "M"),
-            row(1, "two.txt", ""),
-            row(0, "b", ""),
-            row(0, "c", "●"),
-            row(1, "d", "A"),
-            row(2, "new.txt", "A"),
-            row(0, "top.txt", ""),
-        ]
-    );
-    tree.toggle("a");
-    assert_eq!(rows(&tree)[..2], [row(0, "a", "●"), row(0, "b", "")]);
+    assert!(browser.entries[0].folder);
+    assert_eq!(browser.entries[1].size, 0);
 }
 
 #[test]
-fn changed_files_only_hides_the_rest_of_the_working_tree() {
+fn a_folder_browsed_is_read_again_and_gives_way_to_one_that_exists() {
     let dir = working_tree();
     let mut tree = FileTree::default();
     tree.open(dir.path().to_str().unwrap());
-    tree.toggle("a");
-    tree.set_mode(TreeMode::Changed);
-    tree.set_changes(&changes());
+    std::fs::create_dir(dir.child("b/deep")).unwrap();
+    let mut browser = Browser::default();
+    browser.show(&tree, "b/deep");
+    std::fs::write(dir.child("b/deep/later.txt"), b"text").unwrap();
+    assert!(browser.entries.is_empty());
+    browser.read(&tree);
+    assert_eq!(entries(&browser), [("b/deep/later.txt", "")]);
+
+    std::fs::remove_dir_all(dir.child("b")).unwrap();
+    browser.read(&tree);
+    assert_eq!(browser.folder, "");
+    assert_eq!(entries(&browser), [("a", ""), ("top.txt", "")]);
+}
+
+#[test]
+fn changed_files_show_in_their_folders_which_open_and_close() {
+    let mut tree = tree_of(&changes());
+    tree.set_folders(true);
     assert_eq!(
         rows(&tree),
         [
-            row(0, "a", "●"),
-            row(1, "old", "D"),
-            row(1, "gone.txt", "D"),
-            row(1, "one.txt", "M"),
-            row(0, "c", "●"),
+            (0, "a", ""),
+            (1, "old", "D"),
+            (2, "x.txt", "D"),
+            (1, "gone.txt", "D"),
+            (1, "one.txt", "M"),
+            (0, "c", ""),
+            (1, "d", "A"),
+            (2, "new.txt", "A"),
         ]
     );
-    tree.set_mode(TreeMode::All);
-    assert_eq!(rows(&tree).len(), 8);
+    tree.toggle("a");
+    assert_eq!(rows(&tree)[..2], [(0, "a", ""), (0, "c", "")]);
+    // Another status leaves the folder closed.
+    tree.set_changes(&changes());
+    assert!(!tree.rows[0].expanded);
+    tree.toggle("a");
+    assert_eq!(tree.rows.len(), 8);
 }
 
 /// The paths of the rows shown.
@@ -159,8 +188,7 @@ fn shown(tree: &FileTree) -> Vec<&str> {
 
 #[test]
 fn a_list_shows_every_changed_file_by_its_whole_path() {
-    let mut tree = tree_of(&changes());
-    tree.set_mode(TreeMode::List);
+    let tree = tree_of(&changes());
     assert_eq!(
         shown(&tree),
         [
@@ -172,30 +200,29 @@ fn a_list_shows_every_changed_file_by_its_whole_path() {
             "c/d/new.txt"
         ]
     );
+    let folders: Vec<bool> = tree.rows.iter().map(|row| row.folder).collect();
+    assert_eq!(folders, [false, true, false, false, true, false]);
 }
 
 #[test]
-fn a_search_finds_changed_files_at_once_and_the_rest_from_disk() {
-    let dir = working_tree();
-    let mut tree = FileTree::default();
-    tree.open(dir.path().to_str().unwrap());
-    tree.set_changes(&changes());
-    tree.set_search("o*.TXT");
+fn a_search_lists_the_changed_files_it_matches_without_their_folders() {
+    let mut tree = tree_of(&changes());
+    tree.set_folders(true);
+    tree.set_search(" o*.TXT ");
+    assert!(tree.flat());
     assert_eq!(shown(&tree), ["a/gone.txt", "a/one.txt"]);
+    tree.set_search("");
+    assert!(!tree.flat());
+}
 
+#[test]
+fn files_are_found_by_name_anywhere_in_the_working_tree() {
+    let dir = working_tree();
     let owner = Arc::new(());
     let mut found = find_files(dir.path(), "o*.TXT", &Arc::downgrade(&owner));
     found.sort();
     // Lore's own data is never searched.
     assert_eq!(found, ["a/one.txt", "a/two.txt", "top.txt"]);
-    tree.set_found(found);
-    assert_eq!(
-        shown(&tree),
-        ["a/gone.txt", "a/one.txt", "a/two.txt", "top.txt"]
-    );
-    // The other modes keep to the changed files.
-    tree.set_mode(TreeMode::Changed);
-    assert_eq!(shown(&tree), ["a/gone.txt", "a/one.txt"]);
 
     // A search no one waits for any more stops.
     let wanted = Arc::downgrade(&owner);
@@ -214,27 +241,13 @@ fn a_search_reads_names_and_whole_paths_only_with_a_slash() {
 }
 
 #[test]
-fn a_new_status_reads_the_folders_shown_from_disk_again() {
-    let dir = working_tree();
-    let mut tree = FileTree::default();
-    tree.open(dir.path().to_str().unwrap());
-    tree.set_changes(&[]);
-    std::fs::write(dir.child("later.txt"), b"text").unwrap();
-    assert!(!rows(&tree).contains(&row(0, "later.txt", "")));
-    tree.set_changes(&[]);
-    assert!(rows(&tree).contains(&row(0, "later.txt", "")));
-}
-
-#[test]
 fn a_file_listed_twice_keeps_its_conflict() {
     for sections in [
         [Section::Unmerged, Section::Unstaged],
         [Section::Unstaged, Section::Unmerged],
     ] {
-        let mut tree = FileTree::default();
-        tree.set_mode(TreeMode::Changed);
-        tree.set_changes(&sections.map(|section| change("f.txt", LoreFileAction::Keep, section)));
-        assert_eq!(rows(&tree), [row(0, "f.txt", "!")]);
+        let tree = tree_of(&sections.map(|section| change("f.txt", LoreFileAction::Keep, section)));
+        assert_eq!(rows(&tree), [(0, "f.txt", "!")]);
     }
 }
 
@@ -307,7 +320,6 @@ fn a_long_text_file_is_cut_at_the_cap_on_a_character_boundary() {
 /// A tree marked with `changes` alone, read from no disk.
 fn tree_of(changes: &[FileRow]) -> FileTree {
     let mut tree = FileTree::default();
-    tree.set_mode(TreeMode::Changed);
     tree.set_changes(changes);
     tree
 }

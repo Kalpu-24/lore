@@ -76,6 +76,22 @@ fn taking_sides_settles_conflicts_in_the_result() {
 }
 
 #[test]
+fn the_lines_around_a_conflict_stop_at_the_next_one() {
+    let dir = TempDir::new("desktop-conflict-");
+    std::fs::write(dir.path().join("a.txt"), MARKED_UP).unwrap();
+    let editor = ConflictEditor::open(dir.path(), "a.txt");
+    assert_eq!(editor.around(0, 3), ("top\n", "middle\n"));
+    assert_eq!(editor.around(1, 3), ("middle\n", "bottom\n"));
+    assert_eq!(editor.around(0, 0), ("", ""));
+    assert_eq!(editor.around(2, 3), ("", ""));
+
+    let long = format!("one\ntwo\nthree\n{MARKED_UP}");
+    std::fs::write(dir.path().join("b.txt"), long).unwrap();
+    let editor = ConflictEditor::open(dir.path(), "b.txt");
+    assert_eq!(editor.around(0, 2).0, "three\ntop\n");
+}
+
+#[test]
 fn a_file_that_is_not_text_is_picked_by_side() {
     let dir = TempDir::new("desktop-conflict-");
     // Marked up as text all the same, its current side kept in a copy.

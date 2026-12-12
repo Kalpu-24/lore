@@ -1,0 +1,510 @@
+// SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-License-Identifier: MIT
+//! The frame around a tab's pages: the column of pages, the bar with the branch and what syncs
+//! it, and the strips that say what needs the user.
+
+use eframe::egui;
+
+use super::Instance;
+use super::NO_REMOTE;
+use super::View;
+use super::branches::NewBranch;
+use super::finder::Finder;
+use super::finder::Purpose;
+use super::parts::PAGE_MARGIN;
+use super::parts::REVEAL;
+use super::parts::heading;
+use super::parts::notice;
+use super::parts::page;
+use crate::home::remote_state;
+use crate::icon::Icon;
+use crate::library::Library;
+use crate::notify::Live;
+use crate::status::RemoteState;
+use crate::status::Section;
+use crate::status::StatusModel;
+use crate::theme;
+use crate::words;
+use crate::worker::Change;
+
+/// The height of the bar over the pages, and of a strip below it.
+const HEAD: f32 = 64.0;
+const STRIP: f32 = 56.0;
+
+/// The change that brings the working tree to the latest revision of `branch`.
+pub fn switch_to(branch: &str) -> Change {
+    Change::Switch {
+        branch: branch.to_owned(),
+        revision: String::new(),
+    }
+}
+
+/// How the instance stands against its remote: whether the remote answers, since the Sync and
+/// Push buttons count what there is to exchange.
+fn standing(status: &StatusModel) -> Option<(Icon, &'static str, egui::Color32)> {
+    match status.revision.as_ref()?.remote {
+        RemoteState::Unavailable | RemoteState::Unauthorized => remote_state(status),
+        _ if status.local_only() => remote_state(status),
+        _ => Some((Icon::CloudCheck, "Online", theme::ADDED)),
+    }
+}
+
+impl Instance {
+    /// Draws the tab into `ui`.
+    pub fn show(&mut self, ui: &mut egui::Ui, library: &mut Library) {
+        if !self.opened {
+            let busy = self.status.is_running().then(|| {
+                let note = self.status.note.as_ref();
+                note.map_or_else(|| format!("Setting up {}…", self.path()), |n| n.0.clone())
+            });
+            let mut action = None;
+            egui::CentralPanel::default().show(ui, |ui| {
+                action = self.home.show(ui, library, busy.as_deref());
+            });
+            if let Some(action) = action {
+                self.act(ui.ctx(), action);
+            }
+            return;
+        }
+        let mut leave = false;
+        egui::Panel::left("nav")
+            .resizable(false)
+            .exact_size(theme::NAV_WIDTH)
+            .frame(page(egui::Margin::symmetric(14, 0)))
+            .show(ui, |ui| leave = self.nav(ui));
+        if leave {
+            self.hold(String::new());
+            self.home.reread();
+            return;
+        }
+        egui::Panel::top("head")
+            .exact_size(HEAD)
+            .frame(page(egui::Margin::symmetric(PAGE_MARGIN, 0)))
+            .show(ui, |ui| self.head(ui));
+        self.strips(ui);
+        match self.view {
+            View::Home => self.home_page(ui),
+            View::Files => self.files_page(ui),
+            View::History => self.history_page(ui),
+            View::Branches => self.branches_page(ui),
+            View::Locks => self.locks_page(ui),
+            View::Conflicts => self.conflicts_page(ui),
+        }
+        let ctx = ui.ctx().clone();
+        self.confirm(&ctx);
+        self.view_dialog(&ctx);
+        self.new_branch_dialog(&ctx);
+        self.find(&ctx);
+    }
+
+    /// The strips under the bar, each only while there is something to say: what the last call
+    /// failed at, that the user is signed out, and the merge in progress.
+    fn strips(&mut self, ui: &mut egui::Ui) {
+        let frame = || page(egui::Margin::symmetric(PAGE_MARGIN, 10));
+        if let Some(problem) = self.status.problem().map(str::to_owned) {
+            egui::Panel::top("problem").frame(frame()).show(ui, |ui| {
+                let dismissed = notice(ui, &problem, theme::ERROR, |ui| {
+                    theme::icon_button(ui, Icon::Close, "Dismiss").clicked()
+                });
+                if dismissed {
+                    self.status.dismiss_problem();
+                }
+            });
+        }
+        let refused = self
+            .status
+            .revision
+            .as_ref()
+            .is_some_and(|revision| revision.remote == RemoteState::Unauthorized);
+        if refused && self.status.user.is_none() && !self.status.local_only() {
+            let idle = self.idle();
+            egui::Panel::top("signed_out")
+                .frame(frame())
+                .show(ui, |ui| {
+                    let hint = "You're signed out. Sign in to sync, push and lock files.";
+                    let sign_in = notice(ui, hint, theme::WARNING, |ui| {
+                        ui.add_enabled_ui(idle, |ui| theme::action(ui, Icon::Person, "Sign in"))
+                            .inner
+                            .clicked()
+                    });
+                    if sign_in {
+                        self.run(ui.ctx(), false, Change::LogIn);
+                    }
+                });
+        }
+        if self.merging().is_some() {
+            egui::Panel::top("merge")
+                .exact_size(STRIP)
+                .frame(page(egui::Margin::symmetric(PAGE_MARGIN, 0)))
+                .show(ui, |ui| self.merge_strip(ui));
+        }
+    }
+
+    /// The column beside the pages: the repository, the pages, and below them how it stands
+    /// against its remote. Returns whether to go back to the repositories.
+    fn nav(&mut self, ui: &mut egui::Ui) -> bool {
+        let below = egui::Margin {
+            top: 8,
+            bottom: 18,
+            ..egui::Margin::ZERO
+        };
+        egui::Panel::bottom("standing")
+            .show_separator_line(false)
+            .frame(page(below))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                self.standing(ui);
+                let settings = theme::nav_item(ui, Icon::Settings, "Settings", None, 0, false);
+                egui::Popup::menu(&settings).show(|ui| self.settings_menu(ui));
+            });
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.add_space(12.0);
+        let leave = self.repository_menu(ui);
+        ui.add_space(20.0);
+        let conflicts = self.status.files(Section::Unmerged).len();
+        for (view, icon, label) in [
+            (View::Home, Icon::Home, "Home"),
+            (View::Files, Icon::Folder, "Files"),
+            (View::History, Icon::History, "History"),
+            (View::Branches, Icon::Branch, "Branches"),
+            (View::Locks, Icon::Lock, "Locks"),
+            (View::Conflicts, Icon::Warning, "Conflicts"),
+        ] {
+            let active = self.view == view;
+            let (tint, waiting) = if view != View::Conflicts {
+                (None, 0)
+            } else if conflicts > 0 || active {
+                (Some(theme::WARNING), conflicts)
+            } else {
+                continue;
+            };
+            if theme::nav_item(ui, icon, label, tint, waiting, active).clicked() {
+                self.go(ui.ctx(), view);
+            }
+        }
+        leave
+    }
+
+    /// Shows the page `view`, or its start where it is shown already.
+    pub(super) fn go(&mut self, ctx: &egui::Context, view: View) {
+        if self.view == view && view == View::History {
+            self.all_history();
+        }
+        self.view = view;
+        match view {
+            View::Home => self.reread_open(ctx),
+            View::Files => self.browser.read(&self.tree),
+            View::Conflicts => self.open_next_conflict(),
+            View::History | View::Branches | View::Locks => {}
+        }
+    }
+
+    /// The repository's name, over a menu of what to do with the repository itself. Returns
+    /// whether to go back to the others.
+    fn repository_menu(&mut self, ui: &mut egui::Ui) -> bool {
+        let name = self.title();
+        let (button, ()) = theme::row(ui, 40.0, false, &name, |ui, _| {
+            ui.add_space(3.0);
+            Icon::Box.show(ui, 18.0, theme::TEXT_SOFT);
+            ui.add_space(3.0);
+            theme::from_right(
+                ui,
+                |ui| {
+                    Icon::ChevronDown.show(ui, 13.0, theme::TEXT_SOFT);
+                },
+                |ui| {
+                    heading(ui, &name);
+                },
+            );
+        });
+        let button = button.on_hover_text(self.path());
+        let mut leave = false;
+        egui::Popup::menu(&button).show(|ui| {
+            if ui.button((Icon::Home.atom(), "All repositories")).clicked() {
+                leave = true;
+            }
+            let another = ui.button((Icon::Plus.atom(), "Open another in a new tab"));
+            self.wants_tab |= another.clicked();
+            ui.separator();
+            if ui.button((Icon::FolderOut.atom(), REVEAL)).clicked() {
+                let path = std::path::PathBuf::from(self.path());
+                self.reveal(&path);
+            }
+            if ui.button((Icon::Copy.atom(), "Copy path")).clicked() {
+                ui.copy_text(self.path().to_owned());
+            }
+        });
+        leave
+    }
+
+    /// How the instance stands against its remote, or the running call's progress.
+    fn standing(&self, ui: &mut egui::Ui) {
+        let mut hover = Vec::new();
+        if let Some(revision) = &self.status.revision {
+            hover.push(revision.remote.label().to_owned());
+            hover.push(format!("Revision {}", revision.revision_number));
+        }
+        if let Some(updated) = self.updated {
+            hover.push(format!("Updated {}", updated.format("%H:%M:%S")));
+            match &self.live.live {
+                Live::On => {
+                    hover.push("Refreshes when someone pushes, branches or locks".to_owned());
+                }
+                Live::Unavailable(reason) => hover.push(format!(
+                    "No live updates, so it refreshes when the window gains focus: {reason}"
+                )),
+                Live::Off | Live::Subscribing => {}
+            }
+        }
+        let size = egui::vec2(ui.available_width(), 36.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let mut ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(egui::vec2(theme::ROW_MARGIN + 3.0, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        // The library has no way to cancel a call, so a running one shows only its progress.
+        if self.status.is_running() {
+            ui.add(egui::Spinner::new().size(18.0).color(theme::TEXT_SOFT));
+            ui.add_space(3.0);
+            let note = self.status.note.as_ref();
+            let label = note.map_or("Working…", |note| &note.0);
+            let label = theme::line(&mut ui, label, theme::TEXT_SOFT);
+            if let Some(fraction) = note.and_then(|note| note.1) {
+                let mut bar = egui::Rect::from_min_max(
+                    egui::pos2(label.rect.left(), rect.bottom() - 4.0),
+                    egui::pos2(rect.right() - theme::ROW_MARGIN, rect.bottom() - 2.0),
+                );
+                ui.painter().rect_filled(bar, 1, theme::PRESSED);
+                bar.set_width(bar.width() * fraction);
+                ui.painter().rect_filled(bar, 1, theme::TEXT_SOFT);
+            }
+        } else if let Some((icon, label, colour)) = standing(&self.status) {
+            icon.show(&mut ui, 18.0, colour);
+            ui.add_space(3.0);
+            theme::line(&mut ui, label, theme::TEXT_SOFT);
+        }
+        if !hover.is_empty() {
+            response.on_hover_text(hover.join("\n"));
+        }
+    }
+
+    /// What the instance keeps in its working tree, and signing in or out.
+    fn settings_menu(&mut self, ui: &mut egui::Ui) {
+        let idle = self.idle();
+        let label = if self.custom_view {
+            "Edit view (some paths left out)…"
+        } else {
+            "Edit view…"
+        };
+        if ui
+            .add_enabled(idle, egui::Button::new(label))
+            .on_hover_text("Choose which paths the working tree holds")
+            .clicked()
+        {
+            self.edit_view();
+        }
+        if self.status.local_only() {
+            return;
+        }
+        ui.separator();
+        let (label, change) = if let Some(user) = &self.status.user {
+            ui.weak(format!("Signed in as {}", user.name));
+            ("Sign out", Change::LogOut)
+        } else {
+            ("Sign in", Change::LogIn)
+        };
+        if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
+            self.run(ui.ctx(), false, change);
+        }
+    }
+
+    /// Over every page: the current branch, and from the right the menu, Push, Sync and Search.
+    fn head(&mut self, ui: &mut egui::Ui) {
+        let compact = ui.available_width() < 640.0;
+        let idle = self.idle();
+        let local_only = self.status.local_only();
+        let mut change = None;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().interact_size.y = 32.0;
+            let menu = theme::icon_button(ui, Icon::More, "More");
+            egui::Popup::menu(&menu).show(|ui| self.more_menu(ui));
+            let counted = |label: &str, count: usize| match count {
+                0 => label.to_owned(),
+                count => format!("{label} {count}"),
+            };
+            ui.add_enabled_ui(idle && !local_only, |ui| {
+                let label = counted("Push", self.lists.unpushed.len());
+                let push = theme::action_or_icon(ui, Icon::Up, &label, compact)
+                    .on_hover_text("Send your commits to the remote")
+                    .on_disabled_hover_text(if local_only { NO_REMOTE } else { "Working…" });
+                if push.clicked() {
+                    change = Some(Change::Push(String::new()));
+                }
+            });
+            ui.add_enabled_ui(idle, |ui| {
+                let label = counted("Sync", self.lists.to_sync);
+                let sync = theme::action_or_icon(ui, Icon::Down, &label, compact).on_hover_text(
+                    "Get the branch's latest commits, merging them with yours if you have some",
+                );
+                if sync.clicked() {
+                    change = Some(Change::Sync(String::new()));
+                }
+            });
+            let search = theme::action_or_icon(ui, Icon::Search, "Search", compact)
+                .on_hover_text("Find a file, a branch or a commit");
+            if search.clicked() {
+                self.finder = Some(Finder::new(Purpose::Anything));
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                self.branch_menu(ui);
+            });
+        });
+        if let Some(change) = change {
+            self.run(ui.ctx(), false, change);
+        }
+    }
+
+    /// Reading the instance again, and the forced changes.
+    fn more_menu(&mut self, ui: &mut egui::Ui) {
+        let idle = self.idle();
+        if ui
+            .add_enabled(idle, egui::Button::new("Refresh"))
+            .on_hover_text("Read the files, the history, the branches and the locks again")
+            .clicked()
+        {
+            self.refresh(ui.ctx());
+        }
+        if ui
+            .add_enabled(idle, egui::Button::new("Scan for changes"))
+            .on_hover_text("Walk the working tree for changes made outside Lore")
+            .clicked()
+        {
+            self.run(ui.ctx(), true, Change::None);
+        }
+        ui.separator();
+        if ui
+            .add_enabled(idle, egui::Button::new("Force sync…"))
+            .on_hover_text("Sync, discarding local modifications in the way")
+            .clicked()
+        {
+            self.pending_confirm = Some(Change::ForceSync);
+        }
+        let push = egui::Button::new("Force push…");
+        if ui
+            .add_enabled(idle && !self.status.local_only(), push)
+            .on_hover_text("Push, replacing the remote's branch where it moved on")
+            .on_disabled_hover_text(if idle { NO_REMOTE } else { "Working…" })
+            .clicked()
+        {
+            self.pending_confirm = Some(Change::ForcePush);
+        }
+    }
+
+    /// The current branch, over a list of the others to switch to, which waits while files are
+    /// staged: a switch would carry them to the other branch.
+    fn branch_menu(&mut self, ui: &mut egui::Ui) {
+        let current = self.current_branch().to_owned();
+        if current.is_empty() {
+            return;
+        }
+        let name = theme::semibold(&current, 20.0).color(theme::TEXT);
+        let button = theme::quiet(ui, (Icon::Branch.atom(), name, Icon::ChevronDown.atom()))
+            .on_hover_text("Switch branch");
+        let (idle, staged) = (self.idle(), self.staged());
+        let mut picked = None;
+        egui::Popup::menu(&button).width(240.0).show(|ui| {
+            if staged {
+                ui.weak("Commit or untick your files to switch");
+            }
+            egui::ScrollArea::vertical()
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(idle && !staged, |ui| {
+                        for name in self.branches.names() {
+                            let branch = ui.selectable_label(name == current, name);
+                            if branch.clicked() && name != current {
+                                picked = Some(switch_to(name));
+                            }
+                        }
+                    });
+                });
+            ui.separator();
+            let new = egui::Button::new((Icon::Plus.atom(), "New branch…"));
+            if ui.add_enabled(idle, new).clicked() {
+                self.new_branch = Some(NewBranch::default());
+            }
+        });
+        if let Some(change) = picked {
+            self.run(ui.ctx(), false, change);
+        }
+    }
+
+    /// The branch being merged, or its revision where the branch isn't known.
+    pub(super) fn merged_branch(&self) -> String {
+        let incoming = self.merging().unwrap_or_default();
+        self.revision(incoming)
+            .and_then(|row| self.branches.name_of(&row.branch))
+            .or_else(|| {
+                let tip = |row: &&crate::branches::BranchRow| {
+                    [&row.local, &row.remote]
+                        .into_iter()
+                        .flatten()
+                        .any(|latest| latest == incoming)
+                };
+                Some(self.branches.rows.iter().find(tip)?.name.clone())
+            })
+            .unwrap_or_else(|| crate::history::short(incoming).to_owned())
+    }
+
+    /// The merge in progress: what merges into what, how many files are settled, and the ways out
+    /// of it.
+    fn merge_strip(&mut self, ui: &mut egui::Ui) {
+        let compact = ui.available_width() < 680.0;
+        let left = self.status.files(Section::Unmerged).len();
+        let staged = self.status.files(Section::Staged);
+        let settled = staged.iter().filter(|file| file.resolved).count();
+        let message = format!(
+            "Merge {} into {}",
+            self.merged_branch(),
+            self.current_branch()
+        );
+        let idle = self.idle();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.add_space(theme::ROW_MARGIN);
+            let size = egui::vec2(0.0, 30.0);
+            let label = theme::semibold("Finish merge", 13.5);
+            let finish = theme::primary(ui, (Icon::Check.atom(), label), idle && left == 0, size)
+                .on_hover_text("Commit the merge")
+                .on_disabled_hover_text("Settle every file first");
+            if finish.clicked() {
+                let written = self.commit_message.trim();
+                let written = (!written.is_empty()).then(|| written.to_owned());
+                let commit = Change::Commit(written.unwrap_or_else(|| message.clone()));
+                self.run(ui.ctx(), false, commit);
+            }
+            ui.add_enabled_ui(idle, |ui| {
+                let cancel = theme::action_or_icon(ui, Icon::Close, "Cancel merge", compact);
+                if cancel.clicked() {
+                    self.pending_confirm = Some(Change::AbortMerge);
+                }
+            });
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(theme::ROW_MARGIN);
+                Icon::Merge.show(ui, 18.0, theme::TEXT_SOFT);
+                ui.add_space(4.0);
+                heading(ui, message.replacen("Merge", "Merging", 1));
+                let detail = match (left, settled) {
+                    (0, 0) => "No conflicts".to_owned(),
+                    _ => format!(
+                        "{settled} of {} settled",
+                        words::count(left + settled, "file")
+                    ),
+                };
+                theme::line(ui, detail, theme::TEXT_SOFT);
+            });
+        });
+    }
+}

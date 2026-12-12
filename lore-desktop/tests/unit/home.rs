@@ -16,7 +16,13 @@ use lore_desktop::status::Section;
 use lore_desktop::status::StatusMessage;
 use lore_desktop::status::StatusModel;
 
-fn status(remote: RemoteState, url: &str, pending_merge: Option<String>) -> StatusModel {
+/// A status read whole, listing this many changed files.
+fn status(
+    remote: RemoteState,
+    url: &str,
+    pending_merge: Option<String>,
+    changed: usize,
+) -> StatusModel {
     let mut status = StatusModel::default();
     status.start();
     status.apply(StatusMessage::Remote(Some(url.to_owned())));
@@ -26,9 +32,22 @@ fn status(remote: RemoteState, url: &str, pending_merge: Option<String>) -> Stat
         branch: "main".to_owned(),
         revision_number: 1,
         revision: String::new(),
+        local: String::new(),
+        pushed: None,
         remote,
         pending_merge,
     }));
+    for index in 0..changed {
+        status.apply(StatusMessage::File(FileRow {
+            path: format!("f{index}"),
+            from_path: None,
+            action: LoreFileAction::Keep,
+            size: 1,
+            section: Section::Unstaged,
+            folder: false,
+            resolved: false,
+        }));
+    }
     status.apply(StatusMessage::Complete(Ok(())));
     status
 }
@@ -37,43 +56,25 @@ fn icon(status: &StatusModel) -> Option<Icon> {
     card_state(status).map(|(icon, ..)| icon)
 }
 
-/// Adds a changed file to what the status lists.
-fn change(status: &mut StatusModel) {
-    status.apply(StatusMessage::File(FileRow {
-        path: "a".to_owned(),
-        from_path: None,
-        action: LoreFileAction::Keep,
-        size: 1,
-        section: Section::Unstaged,
-        folder: false,
-        resolved: false,
-    }));
-}
-
 #[test]
 fn a_repository_shows_what_is_in_the_way_then_its_remote_then_its_changes() {
     let url = "lore://h/game";
     assert_eq!(icon(&StatusModel::default()), None);
 
-    let mut in_sync = status(RemoteState::InSync, url, None);
-    assert_eq!(icon(&in_sync), Some(Icon::CloudCheck));
-    change(&mut in_sync);
-    assert_eq!(icon(&in_sync), Some(Icon::Pencil));
-
-    let mut behind = status(RemoteState::Behind, url, None);
-    change(&mut behind);
-    assert_eq!(icon(&behind), Some(Icon::Down));
+    let shown = |remote, url, changed| icon(&status(remote, url, None, changed));
+    assert_eq!(shown(RemoteState::InSync, url, 0), Some(Icon::CloudCheck));
+    assert_eq!(shown(RemoteState::InSync, url, 1), Some(Icon::Pencil));
+    assert_eq!(shown(RemoteState::Behind, url, 1), Some(Icon::Down));
 
     // A repository with no remote reads as unavailable, which is no fault of it.
-    let mut local = status(RemoteState::Unavailable, "", None);
-    assert_eq!(icon(&local), Some(Icon::Computer));
-    change(&mut local);
-    assert_eq!(icon(&local), Some(Icon::Pencil));
+    assert_eq!(shown(RemoteState::Unavailable, "", 0), Some(Icon::Computer));
+    assert_eq!(shown(RemoteState::Unavailable, "", 1), Some(Icon::Pencil));
 
-    let merging = status(RemoteState::InSync, url, Some("abcd".to_owned()));
-    assert_eq!(icon(&merging), Some(Icon::Branch));
+    let merging = status(RemoteState::InSync, url, Some("abcd".to_owned()), 0);
+    assert_eq!(icon(&merging), Some(Icon::Merge));
 
     // A read that fails outweighs what an earlier one found.
+    let mut in_sync = status(RemoteState::InSync, url, None, 0);
     in_sync.start();
     in_sync.apply(StatusMessage::Complete(Err("no".to_owned())));
     assert_eq!(icon(&in_sync), Some(Icon::Warning));

@@ -105,6 +105,10 @@ pub struct RevisionSummary {
     pub branch: String,
     pub revision_number: u64,
     pub revision: String,
+    /// The branch's latest revision in the instance, which the working tree may be behind.
+    pub local: String,
+    /// The branch's latest revision on the remote, if it has told one.
+    pub pushed: Option<String>,
     pub remote: RemoteState,
     /// The incoming revision of a merge in progress.
     pub pending_merge: Option<String>,
@@ -147,6 +151,8 @@ pub enum StatusMessage {
     Remote(Option<String>),
     Revision(RevisionSummary),
     File(FileRow),
+    /// What went wrong after part of the change was made, so the status is read all the same.
+    Warning(String),
     /// The call finished: `Err` carries the library's error message.
     Complete(Result<(), String>),
 }
@@ -160,18 +166,22 @@ impl StatusMessage {
                     && data.revision_staged != data.revision
                     && !data.revision_merged.is_zero())
                 .then(|| data.revision_merged.to_string());
+                let remote = RemoteState::classify(
+                    data.remote_available != 0,
+                    data.remote_authorized != 0,
+                    data.remote_branch_exist != 0,
+                    data.is_local_ahead != 0,
+                    data.is_remote_ahead != 0,
+                );
                 Some(Self::Revision(RevisionSummary {
                     repository: data.repository.to_string(),
                     branch: data.branch_name.as_str().to_owned(),
                     revision_number: data.revision_number,
                     revision: data.revision.to_string(),
-                    remote: RemoteState::classify(
-                        data.remote_available != 0,
-                        data.remote_authorized != 0,
-                        data.remote_branch_exist != 0,
-                        data.is_local_ahead != 0,
-                        data.is_remote_ahead != 0,
-                    ),
+                    local: data.revision_local.to_string(),
+                    pushed: (!data.revision_remote.is_zero())
+                        .then(|| data.revision_remote.to_string()),
+                    remote,
                     pending_merge,
                 }))
             }
@@ -237,9 +247,14 @@ pub enum Progress {
 pub struct StatusModel {
     pub revision: Option<RevisionSummary>,
     sections: [Vec<FileRow>; 3],
+    /// What the running status read has reported so far, which replaces the two above once it has
+    /// finished.
+    read: (Option<RevisionSummary>, [Vec<FileRow>; 3]),
     pub progress: Progress,
     /// The last progress the running call reported.
     pub note: Option<(String, Option<f32>)>,
+    /// What the last call left undone although it went on to read the status.
+    pub warning: Option<String>,
     /// The signed-in user, once a call has read it.
     pub user: Option<User>,
     /// The URL of the instance's remote, once a call has read it: empty for a repository with
@@ -253,28 +268,42 @@ impl StatusModel {
         self.remote_url.as_deref() == Some("")
     }
 
-    /// Marks a call running. The last call's results stay until its status read begins, so a
+    /// Marks a call running. The last call's results stay until its status read has finished, so a
     /// change that fails leaves them as they were.
     pub fn start(&mut self) {
         self.progress = Progress::Running;
         self.note = None;
+        self.warning = None;
+    }
+
+    /// What the last call failed at, in whole or in part.
+    pub fn problem(&self) -> Option<&str> {
+        match &self.progress {
+            Progress::Failed(error) => Some(error),
+            _ => self.warning.as_deref(),
+        }
+    }
+
+    /// Forgets what the last call failed at, once the user has read it.
+    pub fn dismiss_problem(&mut self) {
+        self.warning = None;
+        if matches!(self.progress, Progress::Failed(_)) {
+            self.progress = Progress::Done;
+        }
     }
 
     /// Folds one message of the running call into the state.
     pub fn apply(&mut self, message: StatusMessage) {
         match message {
-            StatusMessage::Begin => {
-                self.revision = None;
-                for files in &mut self.sections {
-                    files.clear();
-                }
-            }
+            StatusMessage::Begin => self.read = Default::default(),
             StatusMessage::Progress(label, fraction) => self.note = Some((label, fraction)),
+            StatusMessage::Warning(warning) => self.warning = Some(warning),
             StatusMessage::User(user) => self.user = user,
             StatusMessage::Remote(url) => self.remote_url = url,
-            StatusMessage::Revision(revision) => self.revision = Some(revision),
-            StatusMessage::File(file) => self.sections[file.section.index()].push(file),
+            StatusMessage::Revision(revision) => self.read.0 = Some(revision),
+            StatusMessage::File(file) => self.read.1[file.section.index()].push(file),
             StatusMessage::Complete(Ok(())) => {
+                (self.revision, self.sections) = std::mem::take(&mut self.read);
                 for files in &mut self.sections {
                     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
                 }
@@ -307,16 +336,5 @@ impl StatusModel {
             .iter()
             .map(|file| file.path.clone())
             .collect()
-    }
-}
-
-/// A short label for a file action.
-pub fn action_label(action: LoreFileAction) -> &'static str {
-    match action {
-        LoreFileAction::Keep => "modified",
-        LoreFileAction::Add => "added",
-        LoreFileAction::Delete => "deleted",
-        LoreFileAction::Move => "moved",
-        LoreFileAction::Copy => "copied",
     }
 }

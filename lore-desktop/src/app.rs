@@ -90,11 +90,7 @@ impl LoreDesktop {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.visuals_mut().override_text_color = Some(colour);
-                        let icon = if tab.opened() {
-                            Icon::Folder
-                        } else {
-                            Icon::Home
-                        };
+                        let icon = if tab.opened() { Icon::Box } else { Icon::Home };
                         let title = egui::Button::new((icon.atom(), tab.title())).frame(false);
                         let title = ui.add(title);
                         title.widget_info(|| {
@@ -116,8 +112,7 @@ impl LoreDesktop {
             let add =
                 theme::icon_button(ui, Icon::Plus, "Open, create or clone another repository");
             if add.clicked() {
-                self.tabs.push(Instance::new(String::new()));
-                self.active = self.tabs.len() - 1;
+                self.add_tab();
             }
         });
         if let Some(index) = close {
@@ -154,17 +149,29 @@ impl LoreDesktop {
                 self.library.opened(&path);
             }
         }
-        // The tabs sit on the window's darkest shade, above the repository's panels.
-        let frame = egui::Frame::new()
-            .fill(theme::BACKGROUND)
-            .inner_margin(egui::Margin::symmetric(10, 6));
-        egui::Panel::top("tabs")
-            .frame(frame)
-            .show(ui, |ui| self.tab_bar(ui));
+        // One repository needs no tabs: its own menu opens another.
+        if self.tabs.len() > 1 {
+            let frame = egui::Frame::new()
+                .fill(theme::BACKGROUND)
+                .inner_margin(egui::Margin::symmetric(10, 6));
+            egui::Panel::top("tabs")
+                .frame(frame)
+                .show(ui, |ui| self.tab_bar(ui));
+        }
         if self.active != active && self.active < self.tabs.len() {
             self.tabs[self.active].focused(true);
         }
-        self.tabs[self.active].show(ui, &mut self.library);
+        let tab = &mut self.tabs[self.active];
+        tab.show(ui, &mut self.library);
+        if tab.take_wants_tab() {
+            self.add_tab();
+        }
+    }
+
+    /// Opens a tab on the home page, to pick, create or clone its repository.
+    fn add_tab(&mut self) {
+        self.tabs.push(Instance::new(String::new()));
+        self.active = self.tabs.len() - 1;
     }
 }
 

@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT
 use lore::interface::LoreFileAction;
 use lore_desktop::history::ChangeRow;
-use lore_desktop::history::EXPANDED_LINES;
 use lore_desktop::history::GraphRow;
 use lore_desktop::history::HistoryMessage;
 use lore_desktop::history::HistoryModel;
+use lore_desktop::history::Line;
+use lore_desktop::history::Listing;
 use lore_desktop::history::RevisionRow;
 use lore_desktop::history::graph;
 use lore_desktop::status::Progress;
-use lore_desktop::status::User;
 
 fn revision(number: u64) -> HistoryMessage {
     HistoryMessage::Revision(RevisionRow {
@@ -28,23 +28,44 @@ fn node(name: &str, parents: &[&str]) -> RevisionRow {
     }
 }
 
-fn row(node: usize, upper: &[(usize, usize)], lower: &[(usize, usize)]) -> GraphRow {
-    GraphRow {
-        node,
-        upper: upper.to_vec(),
-        lower: lower.to_vec(),
+/// `row` as committed on the branch of this id.
+fn on(branch: &str, row: RevisionRow) -> RevisionRow {
+    RevisionRow {
+        branch: branch.to_owned(),
+        ..row
     }
+}
+
+fn model(revisions: Vec<RevisionRow>) -> HistoryModel {
+    HistoryModel {
+        revisions,
+        ..Default::default()
+    }
+}
+
+/// The graph's rows, each as its node's lane and its lines as (from, to).
+type Lanes = (usize, Vec<(usize, usize)>, Vec<(usize, usize)>);
+
+fn lanes(rows: &[GraphRow]) -> Vec<Lanes> {
+    let ends = |lines: &[Line]| lines.iter().map(|line| (line.from, line.to)).collect();
+    rows.iter()
+        .map(|row| (row.node, ends(&row.upper), ends(&row.lower)))
+        .collect()
+}
+
+fn laid_out(revisions: &[RevisionRow]) -> Vec<GraphRow> {
+    graph(&revisions.iter().collect::<Vec<_>>())
 }
 
 #[test]
 fn a_line_of_revisions_takes_one_lane() {
-    let rows = graph(&[node("c", &["b"]), node("b", &["a"]), node("a", &[])]);
+    let rows = laid_out(&[node("c", &["b"]), node("b", &["a"]), node("a", &[])]);
     assert_eq!(
-        rows,
+        lanes(&rows),
         [
-            row(0, &[], &[(0, 0)]),
-            row(0, &[(0, 0)], &[(0, 0)]),
-            row(0, &[(0, 0)], &[]),
+            (0, vec![], vec![(0, 0)]),
+            (0, vec![(0, 0)], vec![(0, 0)]),
+            (0, vec![(0, 0)], vec![]),
         ]
     );
 }
@@ -52,82 +73,135 @@ fn a_line_of_revisions_takes_one_lane() {
 #[test]
 fn a_merge_opens_a_lane_that_rejoins_at_the_branch_point() {
     // m merges f into b; f and b both come from a.
-    let rows = graph(&[
-        node("m", &["b", "f"]),
-        node("f", &["a"]),
-        node("b", &["a"]),
-        node("a", &[]),
+    let rows = laid_out(&[
+        on("main", node("m", &["b", "f"])),
+        on("feature", node("f", &["a"])),
+        on("main", node("b", &["a"])),
+        on("main", node("a", &[])),
     ]);
     assert_eq!(
-        rows,
+        lanes(&rows),
         [
-            row(0, &[], &[(0, 0), (0, 1)]),
+            (0, vec![], vec![(0, 0), (0, 1)]),
             // f sits in the merge's lane, beside the main line.
-            row(1, &[(0, 0), (1, 1)], &[(1, 1), (0, 0)]),
-            row(0, &[(0, 0), (1, 1)], &[(0, 0), (1, 1)]),
+            (1, vec![(0, 0), (1, 1)], vec![(1, 1), (0, 0)]),
+            (0, vec![(0, 0), (1, 1)], vec![(0, 0), (1, 1)]),
             // Both lanes lead to a, and join there.
-            row(0, &[(0, 0), (1, 0)], &[]),
+            (0, vec![(0, 0), (1, 0)], vec![]),
+        ]
+    );
+    // The line to f is f's, so it takes its branch's colour from the merge on.
+    assert_eq!(rows[0].lower[0].owner, Some(0));
+    assert_eq!(rows[0].lower[1].owner, Some(1));
+    assert_eq!(rows[3].upper[1].owner, Some(1));
+}
+
+#[test]
+fn a_branch_not_merged_leaves_the_line_it_came_from() {
+    let rows = laid_out(&[
+        on("main", node("b", &["a"])),
+        on("art", node("x", &["a"])),
+        on("main", node("a", &[])),
+    ]);
+    assert_eq!(
+        lanes(&rows),
+        [
+            (0, vec![], vec![(0, 0)]),
+            (1, vec![(0, 0)], vec![(1, 1), (0, 0)]),
+            (0, vec![(0, 0), (1, 0)], vec![]),
         ]
     );
 }
 
 #[test]
 fn a_parent_outside_the_list_runs_to_the_bottom() {
-    let rows = graph(&[node("m", &["b", "elsewhere"]), node("b", &[])]);
-    assert_eq!(rows[0], row(0, &[], &[(0, 0), (0, 1)]));
-    assert_eq!(rows[1], row(0, &[(0, 0), (1, 1)], &[(1, 1)]));
+    let rows = laid_out(&[node("m", &["b", "elsewhere"]), node("b", &[])]);
+    assert_eq!(
+        lanes(&rows),
+        [
+            (0, vec![], vec![(0, 0), (0, 1)]),
+            (0, vec![(0, 0), (1, 1)], vec![(1, 1)]),
+        ]
+    );
+    // The branch merged in is not listed, so no one owns its line.
+    assert_eq!(rows[0].lower[1].owner, None);
 }
 
 #[test]
-fn a_merged_branch_is_read_into_the_list_after_its_merge() {
-    let mut model = HistoryModel {
-        revisions: vec![
-            node("top", &["m"]),
-            node("m", &["b", "f2"]),
-            node("b", &["a"]),
-            node("a", &[]),
-        ],
-        selected: Some(2),
-        ..Default::default()
+fn histories_read_apart_make_one_list_with_parents_last() {
+    let at = |time, row: RevisionRow| RevisionRow {
+        timestamp: Some(time),
+        ..row
     };
-    model.expanded.insert(0);
-    model.expanded.insert(3);
+    let mut model = model(vec![
+        at(9, node("top", &["m"])),
+        at(8, node("m", &["b", "f2"])),
+        at(5, node("b", &["a"])),
+        at(1, node("a", &[])),
+    ]);
+    model.select("b");
     assert_eq!(model.merged_parents(), ["f2"]);
 
-    // The read reaches the branch point, which is listed already.
-    model.insert_merged(
-        "f2",
-        vec![node("f2", &["f1"]), node("f1", &["a"]), node("a", &[])],
-    );
-    let names: Vec<&str> = model
-        .revisions
-        .iter()
-        .map(|r| r.revision.as_str())
-        .collect();
+    // The read reaches the branch point, which is listed already. The clock that stamped f1
+    // was ahead of the one that stamped the revision that followed it.
+    model.add(vec![
+        at(6, node("f2", &["f1"])),
+        at(7, node("f1", &["a"])),
+        at(1, node("a", &[])),
+    ]);
+    let names: Vec<&str> = model.revisions.iter().map(|r| &*r.revision).collect();
     assert_eq!(names, ["top", "m", "f2", "f1", "b", "a"]);
-    assert_eq!(model.selected, Some(4));
-    assert_eq!(model.expanded.iter().copied().collect::<Vec<_>>(), [0, 5]);
+    assert_eq!(model.selected.as_deref(), Some("b"));
     assert!(model.merged_parents().is_empty());
-    // The merged branch takes the second lane, which joins the first at the branch point.
-    assert_eq!(model.graph[2].node, 1);
-    assert_eq!(model.graph[5].upper, [(0, 0), (1, 0)]);
+    assert_eq!(model.position("f1"), Some(3));
+}
+
+#[test]
+fn revisions_are_told_apart_by_the_branches_that_hold_them() {
+    // x and y left main at a; main went on to c, merging x on the way.
+    let model = model(vec![
+        on("main", node("c", &["b", "x"])),
+        on("y", node("y2", &["y1"])),
+        on("y", node("y1", &["a"])),
+        on("x", node("x", &["a"])),
+        on("main", node("b", &["a"])),
+        on("main", node("a", &[])),
+    ]);
+    assert_eq!(model.held_by("c"), [true, false, false, true, true, true]);
+    assert_eq!(model.held_by("elsewhere"), [false; 6]);
+
+    assert_eq!(model.beyond("y2", Some("c")), ["y2", "y1"]);
+    assert!(model.beyond("x", Some("c")).is_empty());
+    assert_eq!(model.beyond("c", Some("a")), ["c", "b"]);
+    // With no base, the branch's own revisions.
+    assert_eq!(model.beyond("y2", None), ["y2", "y1"]);
+    // Against a revision that isn't listed, nothing can be told.
+    assert!(model.beyond("y2", Some("elsewhere")).is_empty());
+}
+
+#[test]
+fn a_listing_keeps_the_places_of_its_revisions() {
+    let model = model(vec![
+        node("d", &["c"]),
+        node("c", &["b"]),
+        node("b", &["a"]),
+        node("a", &[]),
+    ]);
+    let listing = Listing::new(&model, 2, |index| index != 1);
+    assert_eq!(listing.rows, [0, 2]);
+    assert_eq!(listing.graph.len(), 2);
+    assert_eq!(listing.lanes, 2);
+    assert_eq!(Listing::new(&model, 9, |_| false).lanes, 0);
 }
 
 #[test]
 fn a_merge_without_a_message_is_named_after_its_branches() {
-    let on = |row: RevisionRow, branch: &str| RevisionRow {
-        branch: branch.to_owned(),
-        ..row
-    };
-    let mut model = HistoryModel {
-        revisions: vec![
-            on(node("m", &["b", "f"]), "main-id"),
-            on(node("f", &["a"]), "audio-id"),
-            on(node("b", &["a"]), "main-id"),
-            on(node("a", &[]), "main-id"),
-        ],
-        ..Default::default()
-    };
+    let mut model = model(vec![
+        on("main-id", node("m", &["b", "f"])),
+        on("audio-id", node("f", &["a"])),
+        on("main-id", node("b", &["a"])),
+        on("main-id", node("a", &[])),
+    ]);
     let names = |id: &str| match id {
         "main-id" => Some("main".to_owned()),
         "audio-id" => Some("feature/audio".to_owned()),
@@ -167,7 +241,9 @@ fn metadata_belongs_to_the_revision_reported_before_it() {
     // Metadata with no revision before it has no row to go to.
     model.apply(HistoryMessage::Message("stray".to_owned()));
     model.apply(revision(2));
-    model.apply(HistoryMessage::Message("Add maps\n\nLong body".to_owned()));
+    model.apply(HistoryMessage::Message(
+        "Add maps\n\nLong body\n".to_owned(),
+    ));
     model.apply(HistoryMessage::Timestamp(1_700_000_000_000));
     model.apply(revision(1));
     model.apply(HistoryMessage::CreatedBy("ada".to_owned()));
@@ -180,6 +256,7 @@ fn metadata_belongs_to_the_revision_reported_before_it() {
     };
     assert_eq!(newer.number, 2);
     assert_eq!(newer.summary(), "Add maps");
+    assert_eq!(newer.description(), "Long body");
     assert_eq!(newer.timestamp, Some(1_700_000_000_000));
     assert!(newer.created_by.is_empty());
     assert_eq!(older.created_by, "ada");
@@ -187,6 +264,7 @@ fn metadata_belongs_to_the_revision_reported_before_it() {
     assert!(newer.branch.is_empty());
     assert!(older.message.is_empty());
     assert_eq!(older.summary(), "");
+    assert_eq!(older.description(), "");
 }
 
 #[test]
@@ -197,8 +275,7 @@ fn changes_of_the_selected_revision_sort_and_reset_on_selection() {
     model.apply(revision(2));
     model.apply(HistoryMessage::Complete(Ok(())));
 
-    model.select(1);
-    assert_eq!(model.selected_revision().map(|r| r.number), Some(2));
+    model.select("r2");
     assert_eq!(model.changes_progress, Progress::Running);
     model.apply_changes(change("b"));
     model.apply_changes(change("a"));
@@ -208,7 +285,7 @@ fn changes_of_the_selected_revision_sort_and_reset_on_selection() {
     let paths: Vec<_> = model.changes.iter().map(|c| c.path.as_str()).collect();
     assert_eq!(paths, ["a", "b"]);
 
-    model.select(0);
+    model.select("r1");
     assert!(model.changes.is_empty());
     model.apply_changes(HistoryMessage::Complete(Err("gone".to_owned())));
     assert!(matches!(model.changes_progress, Progress::Failed(_)));
@@ -220,63 +297,13 @@ fn a_new_history_clears_the_last_one_and_its_selection() {
     model.start();
     model.apply(revision(1));
     model.apply(HistoryMessage::Complete(Ok(())));
-    model.select(0);
+    model.select("r1");
     model.apply_changes(change("a"));
-
-    model.toggle_expanded(0);
 
     model.start();
     assert!(model.revisions.is_empty());
-    assert!(model.selected_revision().is_none());
+    assert_eq!(model.selected, None);
     assert!(model.changes.is_empty());
-    assert!(model.expanded.is_empty());
     assert_eq!(model.changes_progress, Progress::Idle);
     assert_eq!(model.progress, Progress::Running);
-}
-
-#[test]
-fn an_expanded_revision_takes_a_line_per_message_line_up_to_the_limit() {
-    let mut model = HistoryModel::default();
-    model.start();
-    for message in [
-        "Summary only\n",
-        "Summary\n\nBody line\n",
-        &"line\n".repeat(40),
-    ] {
-        model.apply(revision(1));
-        model.apply(HistoryMessage::Message(message.to_owned()));
-    }
-    assert!(!model.revisions[0].has_description());
-    assert!(model.revisions[1].has_description());
-    assert_eq!(model.row_lines(1), 1);
-    for index in 0..3 {
-        model.toggle_expanded(index);
-    }
-    // A trailing line ending adds no line.
-    assert_eq!(model.row_lines(0), 1);
-    assert_eq!(model.row_lines(1), 3);
-    assert_eq!(model.row_lines(2), EXPANDED_LINES);
-    model.toggle_expanded(1);
-    assert_eq!(model.row_lines(1), 1);
-}
-
-#[test]
-fn a_revision_is_yours_when_its_author_is_the_signed_in_id() {
-    let mut model = HistoryModel::default();
-    model.start();
-    model.apply(revision(1));
-    model.apply(HistoryMessage::CreatedBy("ada-1".to_owned()));
-    let row = &model.revisions[0];
-    let user = |id: &str| User {
-        name: "Ada".to_owned(),
-        id: id.to_owned(),
-    };
-    assert!(row.made_by(Some(&user("ada-1"))));
-    // The name a user shows is not what revisions record.
-    assert!(!row.made_by(Some(&user("Ada"))));
-    assert!(!row.made_by(None));
-    // A revision with no author is no one's.
-    let mut anonymous = row.clone();
-    anonymous.created_by.clear();
-    assert!(!anonymous.made_by(Some(&user(""))));
 }

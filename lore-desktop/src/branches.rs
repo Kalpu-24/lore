@@ -6,20 +6,34 @@ use lore::interface::LoreBranchLocation;
 use lore::interface::LoreEvent;
 
 use crate::status::Progress;
+use crate::words::count;
 
-/// One branch, as one location holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One branch.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BranchRow {
     pub name: String,
     /// The branch's id, which a revision's metadata names it by.
     pub id: String,
-    /// The server holds this branch, rather than the instance.
-    pub remote: bool,
     pub current: bool,
     /// The repository's default branch, which every other branch descends from.
     pub default: bool,
-    /// The revision the branch points at.
-    pub latest: String,
+    /// The revision the instance's own copy of the branch points at, if it has one.
+    pub local: Option<String>,
+    /// The revision the server's copy points at, if it has one.
+    pub remote: Option<String>,
+    /// The id of the branch it was created from; empty for the default branch.
+    pub parent: String,
+    pub creator: String,
+    /// When it was created, in milliseconds since the Unix epoch; 0 where that isn't recorded.
+    pub created: u64,
+}
+
+impl BranchRow {
+    /// The revision the branch points at: the instance's copy, where it has one.
+    pub fn latest(&self) -> &str {
+        let latest = self.local.as_ref().or(self.remote.as_ref());
+        latest.map_or("", String::as_str)
+    }
 }
 
 /// What a branch list call reports, copied out of its events.
@@ -33,15 +47,27 @@ pub enum BranchMessage {
 impl BranchMessage {
     pub fn from_event(event: &LoreEvent) -> Option<Self> {
         match event {
-            LoreEvent::BranchListEntry(data) => Some(Self::Branch(BranchRow {
-                name: data.name.as_str().to_owned(),
-                id: data.id.to_string(),
-                remote: data.location == LoreBranchLocation::Remote,
-                current: data.is_current != 0,
-                // Every other branch records the branch points it was created from.
-                default: data.stack.is_empty(),
-                latest: data.latest.to_string(),
-            })),
+            LoreEvent::BranchListEntry(data) => {
+                let latest = Some(data.latest.to_string());
+                let (local, remote) = match data.location {
+                    LoreBranchLocation::Remote => (None, latest),
+                    LoreBranchLocation::Local => (latest, None),
+                };
+                // Every branch but the default one records the branch points it was created from,
+                // its own first.
+                let parent = data.stack.as_slice().first();
+                Some(Self::Branch(BranchRow {
+                    name: data.name.as_str().to_owned(),
+                    id: data.id.to_string(),
+                    current: data.is_current != 0,
+                    default: parent.is_none(),
+                    local,
+                    remote,
+                    parent: parent.map_or_else(String::new, |point| point.branch.to_string()),
+                    creator: data.creator.as_str().to_owned(),
+                    created: data.created,
+                }))
+            }
             LoreEvent::Complete(data) => Some(Self::Complete(if data.status == 0 {
                 Ok(())
             } else {
@@ -55,27 +81,40 @@ impl BranchMessage {
 /// The branches view's state.
 #[derive(Debug, Default)]
 pub struct BranchModel {
+    /// Each branch once: the current one, the default one, then the others by name.
     pub rows: Vec<BranchRow>,
+    /// What the running call has listed so far.
+    read: Vec<BranchRow>,
     pub progress: Progress,
-    /// The index of the selected row.
-    pub selected: Option<usize>,
+    /// The name of the selected branch.
+    pub selected: Option<String>,
 }
 
 impl BranchModel {
-    /// Clears the last list, for a new call.
+    /// Marks a call running. The last list stays until the call has finished.
     pub fn start(&mut self) {
-        self.rows.clear();
-        self.selected = None;
+        self.read.clear();
         self.progress = Progress::Running;
     }
 
     pub fn apply(&mut self, message: BranchMessage) {
         match message {
-            BranchMessage::Branch(row) => self.rows.push(row),
+            // A branch both the instance and the server hold is reported by each.
+            BranchMessage::Branch(row) => {
+                if let Some(known) = self.read.iter_mut().find(|known| known.name == row.name) {
+                    known.local = known.local.take().or(row.local);
+                    known.remote = known.remote.take().or(row.remote);
+                    known.current |= row.current;
+                } else {
+                    self.read.push(row);
+                }
+            }
             BranchMessage::Complete(Ok(())) => {
-                // By name, with the instance's own copy of a branch before the server's.
-                self.rows
-                    .sort_by(|a, b| a.name.cmp(&b.name).then(a.remote.cmp(&b.remote)));
+                self.rows = std::mem::take(&mut self.read);
+                self.rows.sort_by(|a, b| {
+                    let order = |row: &BranchRow| (!row.current, !row.default);
+                    order(a).cmp(&order(b)).then_with(|| a.name.cmp(&b.name))
+                });
                 self.progress = Progress::Done;
             }
             BranchMessage::Complete(Err(error)) => self.progress = Progress::Failed(error),
@@ -83,22 +122,28 @@ impl BranchModel {
     }
 
     pub fn selected_row(&self) -> Option<&BranchRow> {
-        self.rows.get(self.selected?)
+        self.named(self.selected.as_deref()?)
     }
 
-    /// The name of each branch once, in order.
+    /// The branch called `name`, if it is listed.
+    pub fn named(&self, name: &str) -> Option<&BranchRow> {
+        self.rows.iter().find(|row| row.name == name)
+    }
+
+    /// The name of each branch, in order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        let mut last = None;
-        self.rows.iter().filter_map(move |row| {
-            let name = row.name.as_str();
-            (last.replace(name) != Some(name)).then_some(name)
-        })
+        self.rows.iter().map(|row| row.name.as_str())
     }
 
     /// The name of the branch whose id is `id`, if it is listed.
     pub fn name_of(&self, id: &str) -> Option<String> {
         let row = self.rows.iter().find(|row| row.id == id)?;
         Some(row.name.clone())
+    }
+
+    /// Where the branch whose id is `id` comes in the list, which its colour follows.
+    pub fn place_of(&self, id: &str) -> Option<usize> {
+        self.rows.iter().position(|row| row.id == id)
     }
 }
 
@@ -187,6 +232,37 @@ impl MergeCheck {
             }
             MergeCheckMessage::Complete(Ok(())) => self.progress = Progress::Done,
             MergeCheckMessage::Complete(Err(error)) => self.progress = Progress::Failed(error),
+        }
+    }
+
+    /// What the check found, in a sentence or two.
+    pub fn summary(&self) -> String {
+        let clean = count(self.changes, "file");
+        match &self.progress {
+            Progress::Idle | Progress::Running => "Checking for conflicts…".to_owned(),
+            Progress::Failed(error) => format!("The check for conflicts failed: {error}"),
+            Progress::Done if self.conflict_count == 0 => {
+                format!("It changes {clean}, with no conflicts.")
+            }
+            Progress::Done => {
+                let changes = match self.changes {
+                    0 => String::new(),
+                    _ => format!("changes {clean}, and "),
+                };
+                let mut summary = format!(
+                    "It {changes}leaves {} in conflict for you to settle:",
+                    count(self.conflict_count, "file")
+                );
+                for path in &self.conflicts {
+                    summary.push_str("\n  ");
+                    summary.push_str(path);
+                }
+                if self.conflict_count > CONFLICTS_SHOWN {
+                    let more = self.conflict_count - CONFLICTS_SHOWN;
+                    summary.push_str(&format!("\n  and {more} more"));
+                }
+                summary
+            }
         }
     }
 }

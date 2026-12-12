@@ -15,41 +15,91 @@ const GRID: f32 = 24.0;
 const LINE: f32 = 1.9;
 
 /// The side an icon has beside text.
-pub const SIZE: f32 = 15.0;
+pub const SIZE: f32 = 16.0;
 
 /// An icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    Archive,
+    Audio,
+    Box,
     Branch,
     Check,
+    CheckAll,
+    CheckCircle,
     ChevronDown,
     ChevronRight,
+    ChevronUp,
     Close,
     Cloud,
     CloudCheck,
+    Code,
     Computer,
+    Copy,
+    Document,
     Down,
-    Eye,
+    Expand,
     File,
     Folder,
+    FolderOut,
+    History,
     Home,
+    Image,
     Link,
-    List,
     Lock,
+    Map,
+    Merge,
+    Model,
     More,
     Pencil,
+    Person,
     Plus,
     Refresh,
-    Revision,
+    Right,
     Search,
+    Settings,
     Sort,
-    Tree,
-    TreeChanged,
+    Trash,
     Undo,
+    Unlock,
     Up,
     UpDown,
     Warning,
 }
+
+/// The extensions of the files each icon stands for; any other file takes [`Icon::File`].
+const FILE_TYPES: [(Icon, &[&str]); 6] = [
+    (Icon::Map, &["umap", "unity", "tscn", "scene", "level"]),
+    (
+        Icon::Audio,
+        &["wav", "ogg", "mp3", "flac", "bnk", "wem", "aif", "aiff"],
+    ),
+    (
+        Icon::Image,
+        &[
+            "png", "jpg", "jpeg", "gif", "bmp", "webp", "tga", "psd", "hdr", "exr", "dds", "tif",
+            "tiff", "svg", "ico",
+        ],
+    ),
+    (
+        Icon::Model,
+        &[
+            "uasset", "fbx", "obj", "blend", "gltf", "glb", "usd", "ma", "mb", "max",
+        ],
+    ),
+    (
+        Icon::Code,
+        &[
+            "c", "cc", "cpp", "h", "hpp", "cs", "rs", "py", "js", "ts", "lua", "go", "java", "kt",
+            "swift", "sh", "ps1", "bat", "usf", "ush", "hlsl", "glsl", "gd", "html", "css", "json",
+            "toml", "yaml", "yml", "xml", "ini", "cfg", "uproject", "uplugin",
+        ],
+    ),
+    (
+        Icon::Document,
+        &["md", "markdown", "txt", "rtf", "pdf", "doc", "docx", "csv"],
+    ),
+];
 
 /// A part of an outline, on the grid.
 #[derive(Clone, Copy)]
@@ -73,35 +123,132 @@ const CLOUD: &[Part] = &[
     To(9.0, 19.0),
 ];
 
-const TREE_ROOT: &[Part] = &[
-    To(3.5, 2.5),
-    To(10.5, 2.5),
-    To(10.5, 6.5),
-    To(3.5, 6.5),
-    To(3.5, 2.5),
+/// A sheet with a folded corner.
+const SHEET: &[Part] = &[
+    To(14.0, 3.0),
+    To(5.0, 3.0),
+    To(5.0, 21.0),
+    To(19.0, 21.0),
+    To(19.0, 8.0),
+    To(14.0, 3.0),
+    To(14.0, 8.0),
+    To(19.0, 8.0),
 ];
-const TREE_TRUNK: &[Part] = &[To(7.0, 6.5), To(7.0, 19.0), To(14.0, 19.0)];
+
+const FOLDER: &[Part] = &[
+    Arc(5.0, 6.5, 2.0, 180.0, 270.0),
+    To(9.3, 4.5),
+    To(11.5, 7.5),
+    Arc(19.0, 9.5, 2.0, 270.0, 360.0),
+    Arc(19.0, 17.5, 2.0, 0.0, 90.0),
+    Arc(5.0, 17.5, 2.0, 90.0, 180.0),
+    To(3.0, 6.5),
+];
+
+const LOCK_BODY: &[Part] = &[
+    To(4.5, 10.5),
+    To(19.5, 10.5),
+    To(19.5, 20.5),
+    To(4.5, 20.5),
+    To(4.5, 10.5),
+];
+/// A dot, as a circle no wider than its line.
+const KEYHOLE: &[Part] = &[Circle(12.0, 15.5, 0.7)];
 
 impl Icon {
+    /// The icon of the file `name`, by its extension.
+    pub fn of_file(name: &str) -> Self {
+        let Some((_, extension)) = name.rsplit_once('.') else {
+            return Self::File;
+        };
+        FILE_TYPES
+            .iter()
+            .find(|(_, extensions)| extensions.iter().any(|e| e.eq_ignore_ascii_case(extension)))
+            .map_or(Self::File, |(icon, _)| *icon)
+    }
+
     /// The icon's outlines, each drawn without lifting the pen.
     fn outlines(self) -> &'static [&'static [Part]] {
         match self {
+            Self::Archive => &[
+                &[
+                    To(3.5, 4.0),
+                    To(20.5, 4.0),
+                    To(20.5, 8.5),
+                    To(3.5, 8.5),
+                    To(3.5, 4.0),
+                ],
+                &[To(5.0, 8.5), To(5.0, 20.0), To(19.0, 20.0), To(19.0, 8.5)],
+                &[To(12.0, 11.0), To(12.0, 16.5)],
+                &[To(9.0, 14.0), To(12.0, 17.0), To(15.0, 14.0)],
+            ],
+            Self::Audio => &[
+                &[To(3.0, 10.5), To(3.0, 13.5)],
+                &[To(7.5, 7.5), To(7.5, 16.5)],
+                &[To(12.0, 3.5), To(12.0, 20.5)],
+                &[To(16.5, 7.5), To(16.5, 16.5)],
+                &[To(21.0, 10.5), To(21.0, 13.5)],
+            ],
+            Self::Box => &[
+                &[
+                    To(12.0, 2.5),
+                    To(20.5, 7.2),
+                    To(20.5, 16.8),
+                    To(12.0, 21.5),
+                    To(3.5, 16.8),
+                    To(3.5, 7.2),
+                    To(12.0, 2.5),
+                ],
+                &[To(3.5, 7.2), To(12.0, 12.0), To(20.5, 7.2)],
+                &[To(12.0, 12.0), To(12.0, 21.5)],
+            ],
             Self::Branch => &[
-                &[Circle(6.5, 5.0, 2.5)],
-                &[Circle(6.5, 19.0, 2.5)],
-                &[Circle(17.5, 7.0, 2.5)],
-                &[To(6.5, 7.5), To(6.5, 16.5)],
-                &[Arc(13.0, 9.5, 4.5, 0.0, 90.0), To(6.5, 14.0)],
+                &[
+                    To(2.5, 4.0),
+                    To(8.5, 4.0),
+                    To(8.5, 10.0),
+                    To(2.5, 10.0),
+                    To(2.5, 4.0),
+                ],
+                &[
+                    To(15.5, 4.0),
+                    To(21.5, 4.0),
+                    To(21.5, 10.0),
+                    To(15.5, 10.0),
+                    To(15.5, 4.0),
+                ],
+                &[
+                    To(15.5, 14.0),
+                    To(21.5, 14.0),
+                    To(21.5, 20.0),
+                    To(15.5, 20.0),
+                    To(15.5, 14.0),
+                ],
+                &[To(8.5, 7.0), To(15.5, 7.0)],
+                &[To(12.0, 7.0), To(12.0, 17.0), To(15.5, 17.0)],
             ],
             Self::Check => &[&[To(4.5, 12.5), To(9.5, 17.5), To(19.5, 7.0)]],
+            Self::CheckAll => &[
+                &[To(1.5, 12.5), To(6.0, 17.0), To(15.5, 7.0)],
+                &[To(10.0, 15.5), To(11.8, 17.0), To(22.0, 7.0)],
+            ],
+            Self::CheckCircle => &[
+                &[Circle(12.0, 12.0, 9.5)],
+                &[To(7.5, 12.5), To(10.8, 15.8), To(16.5, 9.0)],
+            ],
             Self::ChevronDown => &[&[To(6.0, 9.0), To(12.0, 15.0), To(18.0, 9.0)]],
             Self::ChevronRight => &[&[To(9.0, 6.0), To(15.0, 12.0), To(9.0, 18.0)]],
+            Self::ChevronUp => &[&[To(6.0, 15.0), To(12.0, 9.0), To(18.0, 15.0)]],
             Self::Close => &[
                 &[To(6.0, 6.0), To(18.0, 18.0)],
                 &[To(18.0, 6.0), To(6.0, 18.0)],
             ],
             Self::Cloud => &[CLOUD],
             Self::CloudCheck => &[CLOUD, &[To(8.0, 13.0), To(11.0, 16.0), To(16.0, 11.0)]],
+            Self::Code => &[
+                &[To(8.0, 6.0), To(2.0, 12.0), To(8.0, 18.0)],
+                &[To(16.0, 6.0), To(22.0, 12.0), To(16.0, 18.0)],
+            ],
             Self::Computer => &[
                 &[
                     To(3.0, 4.5),
@@ -113,37 +260,70 @@ impl Icon {
                 &[To(12.0, 16.0), To(12.0, 20.0)],
                 &[To(8.0, 20.0), To(16.0, 20.0)],
             ],
+            Self::Copy => &[
+                &[
+                    To(8.0, 3.0),
+                    To(20.0, 3.0),
+                    To(20.0, 17.0),
+                    To(8.0, 17.0),
+                    To(8.0, 3.0),
+                ],
+                &[To(4.0, 7.0), To(4.0, 21.0), To(16.0, 21.0)],
+            ],
+            Self::Document => &[
+                SHEET,
+                &[To(8.5, 12.5), To(15.5, 12.5)],
+                &[To(8.5, 16.5), To(15.5, 16.5)],
+            ],
             Self::Down => &[
                 &[To(12.0, 4.5), To(12.0, 19.0)],
                 &[To(5.5, 12.5), To(12.0, 19.0), To(18.5, 12.5)],
             ],
-            Self::Eye => &[
-                &[Arc(12.0, 18.5, 11.5, 214.0, 326.0)],
-                &[Arc(12.0, 5.5, 11.5, 34.0, 146.0)],
-                &[Circle(12.0, 12.0, 3.0)],
+            Self::Expand => &[
+                &[To(7.0, 8.5), To(12.0, 3.5), To(17.0, 8.5)],
+                &[To(7.0, 15.5), To(12.0, 20.5), To(17.0, 15.5)],
             ],
-            Self::File => &[&[
-                To(14.0, 3.0),
-                To(5.0, 3.0),
-                To(5.0, 21.0),
-                To(19.0, 21.0),
-                To(19.0, 8.0),
-                To(14.0, 3.0),
-                To(14.0, 8.0),
-                To(19.0, 8.0),
+            Self::File => &[SHEET],
+            Self::Folder => &[FOLDER],
+            Self::FolderOut => &[
+                FOLDER,
+                &[To(12.0, 16.5), To(12.0, 11.0)],
+                &[To(9.0, 13.5), To(12.0, 10.5), To(15.0, 13.5)],
+            ],
+            // A clock whose rim turns back on itself.
+            Self::History => &[
+                &[Arc(12.5, 12.0, 8.5, -150.0, 150.0)],
+                &[To(2.5, 7.5), To(5.1, 12.5), To(9.5, 9.0)],
+                &[To(12.5, 7.5), To(12.5, 12.5), To(16.0, 14.5)],
+            ],
+            Self::Home => &[&[
+                To(4.5, 10.0),
+                To(12.0, 3.5),
+                To(19.5, 10.0),
+                To(19.5, 20.5),
+                To(14.5, 20.5),
+                To(14.5, 14.0),
+                To(9.5, 14.0),
+                To(9.5, 20.5),
+                To(4.5, 20.5),
+                To(4.5, 10.0),
             ]],
-            Self::Folder => &[&[
-                Arc(5.0, 6.5, 2.0, 180.0, 270.0),
-                To(9.3, 4.5),
-                To(11.5, 7.5),
-                Arc(19.0, 9.5, 2.0, 270.0, 360.0),
-                Arc(19.0, 17.5, 2.0, 0.0, 90.0),
-                Arc(5.0, 17.5, 2.0, 90.0, 180.0),
-                To(3.0, 6.5),
-            ]],
-            Self::Home => &[
-                &[To(2.5, 11.0), To(12.0, 3.0), To(21.5, 11.0)],
-                &[To(5.0, 9.5), To(5.0, 20.5), To(19.0, 20.5), To(19.0, 9.5)],
+            Self::Image => &[
+                &[
+                    To(3.5, 3.5),
+                    To(20.5, 3.5),
+                    To(20.5, 20.5),
+                    To(3.5, 20.5),
+                    To(3.5, 3.5),
+                ],
+                &[
+                    To(6.5, 17.0),
+                    To(10.0, 12.5),
+                    To(12.5, 15.5),
+                    To(14.5, 13.0),
+                    To(17.5, 17.0),
+                    To(6.5, 17.0),
+                ],
             ],
             Self::Link => &[
                 &[
@@ -158,33 +338,51 @@ impl Icon {
                 ],
                 &[To(8.5, 12.0), To(15.5, 12.0)],
             ],
-            Self::List => &[
-                &[To(9.0, 6.0), To(20.5, 6.0)],
-                &[To(9.0, 12.0), To(20.5, 12.0)],
-                &[To(9.0, 18.0), To(20.5, 18.0)],
-                &[Circle(4.5, 6.0, 0.6)],
-                &[Circle(4.5, 12.0, 0.6)],
-                &[Circle(4.5, 18.0, 0.6)],
-            ],
             Self::Lock => &[
-                &[
-                    To(4.5, 10.5),
-                    To(19.5, 10.5),
-                    To(19.5, 20.5),
-                    To(4.5, 20.5),
-                    To(4.5, 10.5),
-                ],
+                LOCK_BODY,
+                KEYHOLE,
                 &[
                     To(7.5, 10.5),
                     Arc(12.0, 7.5, 4.5, 180.0, 360.0),
                     To(16.5, 10.5),
                 ],
             ],
+            Self::Map => &[
+                &[
+                    To(3.5, 5.5),
+                    To(9.0, 3.5),
+                    To(15.0, 5.5),
+                    To(20.5, 3.5),
+                    To(20.5, 18.5),
+                    To(15.0, 20.5),
+                    To(9.0, 18.5),
+                    To(3.5, 20.5),
+                    To(3.5, 5.5),
+                ],
+                &[To(9.0, 3.5), To(9.0, 18.5)],
+                &[To(15.0, 5.5), To(15.0, 20.5)],
+            ],
+            Self::Merge => &[
+                &[To(12.0, 3.0), To(12.0, 12.5), To(6.0, 20.5)],
+                &[To(12.0, 12.5), To(18.0, 20.5)],
+                &[To(8.0, 7.0), To(12.0, 3.0), To(16.0, 7.0)],
+            ],
+            Self::Model => &[
+                &[
+                    To(12.0, 3.0),
+                    To(21.0, 8.0),
+                    To(12.0, 13.0),
+                    To(3.0, 8.0),
+                    To(12.0, 3.0),
+                ],
+                &[To(3.0, 12.5), To(12.0, 17.5), To(21.0, 12.5)],
+                &[To(3.0, 16.8), To(12.0, 21.8), To(21.0, 16.8)],
+            ],
             // Dots, as circles no wider than their line.
             Self::More => &[
-                &[Circle(5.0, 12.0, 0.7)],
+                &[Circle(12.0, 5.0, 0.7)],
                 &[Circle(12.0, 12.0, 0.7)],
-                &[Circle(19.0, 12.0, 0.7)],
+                &[Circle(12.0, 19.0, 0.7)],
             ],
             Self::Pencil => &[&[
                 To(4.0, 20.0),
@@ -194,6 +392,15 @@ impl Icon {
                 To(8.5, 19.0),
                 To(4.0, 20.0),
             ]],
+            Self::Person => &[
+                &[Circle(12.0, 8.0, 3.8)],
+                &[
+                    To(4.5, 20.0),
+                    Arc(9.5, 20.0, 5.0, 180.0, 270.0),
+                    Arc(14.5, 20.0, 5.0, 270.0, 360.0),
+                    To(4.5, 20.0),
+                ],
+            ],
             Self::Plus => &[
                 &[To(12.0, 4.5), To(12.0, 19.5)],
                 &[To(4.5, 12.0), To(19.5, 12.0)],
@@ -202,46 +409,38 @@ impl Icon {
                 &[Arc(12.0, 12.0, 8.5, 0.0, 318.0), To(20.5, 8.5)],
                 &[To(20.5, 3.0), To(20.5, 8.5), To(15.0, 8.5)],
             ],
-            Self::Revision => &[
-                &[Circle(12.0, 12.0, 4.0)],
-                &[To(2.0, 12.0), To(8.0, 12.0)],
-                &[To(16.0, 12.0), To(22.0, 12.0)],
+            Self::Right => &[
+                &[To(4.5, 12.0), To(19.0, 12.0)],
+                &[To(12.5, 5.5), To(19.0, 12.0), To(12.5, 18.5)],
             ],
             Self::Search => &[
                 &[Circle(10.5, 10.5, 7.0)],
                 &[To(15.5, 15.5), To(21.0, 21.0)],
+            ],
+            // A cogwheel: a rim with eight teeth around its hole.
+            Self::Settings => &[
+                &[Circle(12.0, 12.0, 3.0)],
+                &[Circle(12.0, 12.0, 7.0)],
+                &[To(19.0, 12.0), To(21.8, 12.0)],
+                &[To(16.95, 16.95), To(18.9, 18.9)],
+                &[To(12.0, 19.0), To(12.0, 21.8)],
+                &[To(7.05, 16.95), To(5.1, 18.9)],
+                &[To(5.0, 12.0), To(2.2, 12.0)],
+                &[To(7.05, 7.05), To(5.1, 5.1)],
+                &[To(12.0, 5.0), To(12.0, 2.2)],
+                &[To(16.95, 7.05), To(18.9, 5.1)],
             ],
             Self::Sort => &[
                 &[To(4.0, 6.5), To(20.0, 6.5)],
                 &[To(4.0, 12.0), To(15.0, 12.0)],
                 &[To(4.0, 17.5), To(10.0, 17.5)],
             ],
-            Self::Tree => &[
-                TREE_ROOT,
-                TREE_TRUNK,
-                &[To(7.0, 10.0), To(14.0, 10.0)],
-                &[
-                    To(14.0, 7.5),
-                    To(20.5, 7.5),
-                    To(20.5, 12.5),
-                    To(14.0, 12.5),
-                    To(14.0, 7.5),
-                ],
-                &[
-                    To(14.0, 16.5),
-                    To(20.5, 16.5),
-                    To(20.5, 21.5),
-                    To(14.0, 21.5),
-                    To(14.0, 16.5),
-                ],
-            ],
-            // The tree, with dots for the changed files it is down to.
-            Self::TreeChanged => &[
-                TREE_ROOT,
-                TREE_TRUNK,
-                &[To(7.0, 10.0), To(14.0, 10.0)],
-                &[Circle(17.0, 10.0, 1.2)],
-                &[Circle(17.0, 19.0, 1.2)],
+            Self::Trash => &[
+                &[To(3.5, 6.0), To(20.5, 6.0)],
+                &[To(9.0, 6.0), To(9.0, 3.5), To(15.0, 3.5), To(15.0, 6.0)],
+                &[To(5.5, 6.0), To(5.5, 20.5), To(18.5, 20.5), To(18.5, 6.0)],
+                &[To(10.0, 10.0), To(10.0, 16.5)],
+                &[To(14.0, 10.0), To(14.0, 16.5)],
             ],
             Self::Undo => &[
                 &[To(8.5, 4.5), To(3.5, 9.5), To(8.5, 14.5)],
@@ -250,6 +449,11 @@ impl Icon {
                     Arc(15.0, 14.5, 5.0, 270.0, 450.0),
                     To(10.0, 19.5),
                 ],
+            ],
+            Self::Unlock => &[
+                LOCK_BODY,
+                KEYHOLE,
+                &[To(7.5, 10.5), Arc(12.0, 6.5, 4.5, 180.0, 345.0)],
             ],
             Self::Up => &[
                 &[To(12.0, 19.5), To(12.0, 5.0)],

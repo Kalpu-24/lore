@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The locks view's model: the file locks the remote holds on a branch, folded from the events of
-//! `lock file query`.
+//! The locks view's model: the file locks the remote holds, folded from the events of `lock file
+//! query`.
 
 use std::collections::BTreeSet;
 
@@ -14,6 +14,8 @@ use crate::status::Progress;
 pub struct LockRow {
     /// The locked path, relative to the instance's root.
     pub path: String,
+    /// The id of the branch the lock is on.
+    pub branch: String,
     /// The identity of the user holding the lock.
     pub owner: String,
     /// When the lock was taken, in milliseconds since the Unix epoch.
@@ -33,6 +35,7 @@ impl LockMessage {
         match event {
             LoreEvent::LockFileQuery(data) => Some(Self::Lock(LockRow {
                 path: data.path.as_str().to_owned(),
+                branch: data.branch.to_string(),
                 owner: data.owner.as_str().to_owned(),
                 locked_at: data.locked_at,
             })),
@@ -49,29 +52,43 @@ impl LockMessage {
 /// The locks view's state: the last query's locks, and the rows selected among them.
 #[derive(Debug, Default)]
 pub struct LockModel {
+    /// The locks on every branch, by path.
     pub rows: Vec<LockRow>,
+    /// What the running query has reported so far.
+    read: Vec<LockRow>,
     pub progress: Progress,
-    /// Indexes into `rows`, which change only on [`LockModel::start`].
+    /// Indexes into `rows`, cleared whenever those change.
     selected: BTreeSet<usize>,
 }
 
 impl LockModel {
-    /// Clears the last query, for a new one.
+    /// Marks a query running. The last one's locks stay until it has finished.
     pub fn start(&mut self) {
-        self.rows.clear();
-        self.selected.clear();
+        self.read.clear();
         self.progress = Progress::Running;
     }
 
     pub fn apply(&mut self, message: LockMessage) {
         match message {
-            LockMessage::Lock(row) => self.rows.push(row),
+            LockMessage::Lock(row) => self.read.push(row),
             LockMessage::Complete(Ok(())) => {
-                self.rows.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                self.rows = std::mem::take(&mut self.read);
+                self.rows
+                    .sort_unstable_by(|a, b| (&a.path, &a.branch).cmp(&(&b.path, &b.branch)));
+                self.selected.clear();
                 self.progress = Progress::Done;
             }
             LockMessage::Complete(Err(error)) => self.progress = Progress::Failed(error),
         }
+    }
+
+    /// The lock on the file at `path`: the one on `branch` where there are several.
+    pub fn on(&self, path: &str, branch: &str) -> Option<&LockRow> {
+        let first = self.rows.partition_point(|row| row.path.as_str() < path);
+        let locks = self.rows[first..].iter().take_while(|row| row.path == path);
+        let mut locks = locks.peekable();
+        let any = locks.peek().copied();
+        locks.find(|row| row.branch == branch).or(any)
     }
 
     /// Selects the row at `index`, or clears it if it was selected.
@@ -85,11 +102,8 @@ impl LockModel {
         self.selected.contains(&index)
     }
 
-    /// The paths of the selected locks, in display order.
-    pub fn selected_paths(&self) -> Vec<String> {
-        self.selected
-            .iter()
-            .map(|&index| self.rows[index].path.clone())
-            .collect()
+    /// The selected locks, by path.
+    pub fn selected(&self) -> impl Iterator<Item = &LockRow> {
+        self.selected.iter().map(|&index| &self.rows[index])
     }
 }

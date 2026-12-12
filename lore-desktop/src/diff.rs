@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The diff view's model: one file's unified diff, from `file diff`, laid out side by side.
+//! The diff view's model: the lines of one file's unified diff, from `file diff`.
 
 use lore::interface::LoreEvent;
 
@@ -10,118 +10,79 @@ use crate::status::Progress;
 /// more than this of any file's content.
 pub const DIFF_CAP: usize = 1 << 20;
 
-/// What a side-by-side row shows.
+/// What a row of the diff shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
-    /// The same line on both sides.
+    /// A line both files hold.
     Context,
-    /// A line only the old side holds.
+    /// A line only the old file holds.
     Removed,
-    /// A line only the new side holds.
+    /// A line only the new file holds.
     Added,
-    /// A line the new side holds in place of the old side's.
-    Changed,
-    /// A hunk's header, naming where it starts.
-    Hunk,
+    /// This many unchanged lines left out before the next change.
+    Gap(u32),
     /// Text that is no line of either file, such as a move or "Binary files differ".
     Note,
 }
 
-/// One row of the side-by-side diff: a line of the old file, of the new file, or of both.
+/// One row of the diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffRow {
     pub kind: RowKind,
-    /// The old file's line number and text.
-    pub old: Option<(u32, String)>,
-    /// The new file's line number and text.
-    pub new: Option<(u32, String)>,
-    /// The text of a hunk header or note.
+    /// The line's number: in the new file, or in the old one for a removed line.
+    pub number: u32,
     pub text: String,
 }
 
-impl DiffRow {
-    fn note(kind: RowKind, text: &str) -> Self {
-        Self {
-            kind,
-            old: None,
-            new: None,
-            text: text.to_owned(),
-        }
-    }
-}
-
-/// Lays a unified diff out side by side. Within a hunk, a run of removed lines and the run of
-/// added lines after it pair up row by row as changed lines; what is left of the longer run
-/// stands alone.
-pub fn side_by_side(patch: &str) -> Vec<DiffRow> {
+/// The rows of a unified diff, with the lines left out between its hunks counted.
+pub fn rows(patch: &str) -> Vec<DiffRow> {
     let mut rows = Vec::new();
-    let mut removed: Vec<(u32, String)> = Vec::new();
-    let mut added: Vec<(u32, String)> = Vec::new();
-    let (mut old_line, mut new_line) = (0, 0);
+    let (mut old_line, mut new_line) = (1, 1);
     let mut in_hunk = false;
-    let flush = |rows: &mut Vec<DiffRow>, removed: &mut Vec<_>, added: &mut Vec<_>| {
-        let count = removed.len().max(added.len());
-        let mut removed = removed.drain(..);
-        let mut added = added.drain(..);
-        for _ in 0..count {
-            let (old, new) = (removed.next(), added.next());
-            let kind = match (&old, &new) {
-                (Some(_), Some(_)) => RowKind::Changed,
-                (Some(_), None) => RowKind::Removed,
-                _ => RowKind::Added,
-            };
+    for line in patch.lines() {
+        let mut push = |kind, number, text: &str| {
             rows.push(DiffRow {
                 kind,
-                old,
-                new,
-                text: String::new(),
+                number,
+                text: text.to_owned(),
             });
-        }
-    };
-    for line in patch.lines() {
+        };
         if let Some((old_start, new_start)) = hunk_starts(line) {
-            flush(&mut rows, &mut removed, &mut added);
+            // A file that did not exist starts at line 0.
+            let skipped = u32::saturating_sub(new_start, new_line);
+            if skipped > 0 {
+                push(RowKind::Gap(skipped), 0, "");
+            }
             (old_line, new_line) = (old_start, new_start);
             in_hunk = true;
-            rows.push(DiffRow::note(RowKind::Hunk, line));
             continue;
         }
         if !in_hunk {
             // The `---` and `+++` headers name the two sides, which the view names itself.
             if !line.starts_with("--- ") && !line.starts_with("+++ ") {
-                rows.push(DiffRow::note(RowKind::Note, line));
+                push(RowKind::Note, 0, line);
             }
             continue;
         }
         match line.split_at_checked(1) {
             Some(("-", text)) => {
-                removed.push((old_line, text.to_owned()));
+                push(RowKind::Removed, old_line, text);
                 old_line += 1;
             }
             Some(("+", text)) => {
-                added.push((new_line, text.to_owned()));
+                push(RowKind::Added, new_line, text);
                 new_line += 1;
             }
             Some((" ", text)) => {
-                flush(&mut rows, &mut removed, &mut added);
-                rows.push(DiffRow {
-                    kind: RowKind::Context,
-                    old: Some((old_line, text.to_owned())),
-                    new: Some((new_line, text.to_owned())),
-                    text: String::new(),
-                });
+                push(RowKind::Context, new_line, text);
                 old_line += 1;
                 new_line += 1;
             }
             // "\ No newline at end of file" qualifies the line before it.
             Some(("\\", _)) => {}
-            _ => {
-                flush(&mut rows, &mut removed, &mut added);
-                rows.push(DiffRow::note(RowKind::Note, line));
-            }
+            _ => push(RowKind::Note, 0, line),
         }
     }
-    flush(&mut rows, &mut removed, &mut added);
     rows
 }
 
@@ -161,33 +122,54 @@ impl DiffMessage {
     }
 }
 
-/// The diff view's state: one file's diff between two sides.
+/// The diff view's state: one file's diff between two revisions.
 #[derive(Debug, Default)]
 pub struct DiffModel {
     pub path: String,
-    /// What the two sides are, for the view's header.
-    pub sides: String,
+    /// The revisions the diff is between: empty for the current one and for the working tree.
+    pub source: String,
+    pub target: String,
     pub rows: Vec<DiffRow>,
+    /// How many lines the new file adds and the old one loses.
+    pub added: usize,
+    pub removed: usize,
     /// The patch was cut at [`DIFF_CAP`].
     pub cut: bool,
+    /// The rows are an earlier call's, shown until the running one reports its own.
+    outdated: bool,
     pub progress: Progress,
 }
 
 impl DiffModel {
-    /// A diff of `path` between the sides `sides` names, to be filled by its call.
-    pub fn start(path: String, sides: String) -> Self {
+    /// A diff of `path` from `source` to `target`, to be filled by its call.
+    pub fn start(path: &str, source: &str, target: &str) -> Self {
         Self {
-            path,
-            sides,
+            path: path.to_owned(),
+            source: source.to_owned(),
+            target: target.to_owned(),
             progress: Progress::Running,
             ..Self::default()
         }
     }
 
+    /// Waits for another call on the same file and revisions, showing the rows read before.
+    pub fn read_again(&mut self) {
+        self.outdated = true;
+        self.progress = Progress::Running;
+    }
+
     pub fn apply(&mut self, message: DiffMessage) {
+        if std::mem::take(&mut self.outdated) {
+            self.rows.clear();
+            (self.added, self.removed, self.cut) = (0, 0, false);
+        }
         match message {
             DiffMessage::Patch(patch, cut) => {
-                self.rows.extend(side_by_side(&patch));
+                let rows = rows(&patch);
+                let count = |kind| rows.iter().filter(|row| row.kind == kind).count();
+                self.added += count(RowKind::Added);
+                self.removed += count(RowKind::Removed);
+                self.rows.extend(rows);
                 self.cut |= cut;
             }
             DiffMessage::Complete(Ok(())) => self.progress = Progress::Done,
