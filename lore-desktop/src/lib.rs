@@ -13,6 +13,7 @@ pub mod diff;
 pub mod files;
 pub mod history;
 pub mod home;
+pub mod icon;
 pub mod instance;
 pub mod library;
 pub mod locks;

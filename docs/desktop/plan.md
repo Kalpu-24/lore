@@ -88,6 +88,11 @@ million-row lists, and one native binary. In build order, foundations first:
       and the remotes are kept with the open tabs. Start from takes a branch name or a revision.
       A failed list offers Sign in. No Cancel clone: the library can't cancel a call. Checked by
       hand against a local `loreserver`: create local and commit, list a server, clone a branch.
+      The page is a greeting, a search field with a sort menu, and one list under two tabs, the
+      remote and the local repositories. A local repository's row shows its branch, its path and
+      the one thing to know about it (a merge under way, its changes, or where it stands against
+      its remote), read when the page opens and when the window gains focus. Creating, cloning and
+      adding a remote open as dialogs.
 - [x] File browser: a tree with change icons, a dot on folders holding changes, a modified-only
       filter; previews of text (with its changes inline), Markdown (rendered or code) and images;
       type and size for other binaries. The Files view reads a folder from disk when it is first
@@ -165,18 +170,20 @@ million-row lists, and one native binary. In build order, foundations first:
       `Merge <source> into <target>`, each side named by the branch its parent was committed on
       (from the revision's `branch` metadata and the branch list), or by its revision where that
       branch isn't listed.
-- [x] Look and layout of Epic's client, read from its source: a dark theme on its colours (blue
-      accent #0070E0, menus #383838 with a #4C4C4C border, subtle borders #333) and four-pixel
-      spacing; a header with a breadcrumb back to the repositories, the branch switcher, Sync,
-      Push, a Custom view pill when the view leaves paths out, and a settings menu holding
-      Refresh, Scan, Edit view, the forced changes and sign in or out; the repository's name with
-      its state on one line; and tabs for File browser, Revisions, Branches and Locks. The file
+- [x] Look and layout: the layout of Epic's client, read from its source, in a quieter look of our
+      own. `theme.rs` holds the look: near-black greys, one muted blue accent, the system's
+      interface font on Windows (Segoe UI; macOS and Linux keep egui's until a font is bundled),
+      and rounded outlines. `icon.rs` draws every icon as single-colour lines, so none is an emoji
+      or a font's glyph. A one-row header holds the way back to the repositories, the
+      repository's name with its state, the branch switcher, Sync, Push, a Custom view button when
+      the view leaves paths out, and a settings menu holding Refresh, Scan, Edit view, the forced
+      changes and sign in or out. Below it are tabs for File browser, Revisions, Branches and
+      Locks. The file
       browser keeps the tree in a left sidebar (a quarter of the window, resizable from 15% to
       40%) with Commit changes at its foot, and the selected file beside it. Commit changes opens
       the submit flow: the sidebar holds Back to file browser, the changes by section and the
       commit message, and clicking a file shows its diff, or a conflict in the editor, beside it.
-      Merges in progress show as a banner. Not matched: Epic's icon font, as egui draws its own
-      glyphs.
+      Merges in progress show as a banner.
 - [ ] Installers per platform, and updates. Waiting on the owner's choices, as each one
       publishes something or needs credentials: where releases are hosted (the fork's GitHub
       Releases, or elsewhere), whether builds are signed (an Authenticode certificate on Windows,

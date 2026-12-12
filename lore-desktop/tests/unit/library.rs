@@ -7,6 +7,20 @@ use lore_desktop::library::Library;
 use lore_desktop::library::RECENT_LIMIT;
 use lore_desktop::library::check_remote_url;
 use lore_desktop::library::check_repository_name;
+use lore_desktop::library::folder_name;
+use lore_desktop::library::matching;
+
+#[test]
+fn repositories_are_found_whatever_the_case_and_sorted_by_their_last_segment() {
+    let names = ["/w/Zebra", "C:\\games\\apple\\", "/w/Mango"].map(str::to_owned);
+    assert_eq!(folder_name(&names[1]), "apple");
+    assert_eq!(matching(&names, "", false), [0, 1, 2]);
+    assert_eq!(matching(&names, " ", true), [1, 2, 0]);
+    assert_eq!(matching(&names, "ZEB", false), [0]);
+    // The whole path counts, so a parent folder finds what it holds.
+    assert_eq!(matching(&names, "/w/", true), [2, 0]);
+    assert!(matching(&names, "pear", false).is_empty());
+}
 
 #[test]
 fn opening_moves_a_repository_to_the_front_once_and_keeps_the_limit() {

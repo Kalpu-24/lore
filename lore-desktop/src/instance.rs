@@ -48,7 +48,9 @@ use crate::history::HistoryMessage;
 use crate::history::HistoryModel;
 use crate::home::HomeAction;
 use crate::home::HomeState;
+use crate::icon::Icon;
 use crate::library::Library;
+use crate::library::folder_name;
 use crate::locks::LockMessage;
 use crate::locks::LockModel;
 use crate::notify::Live;
@@ -61,6 +63,10 @@ use crate::status::StatusMessage;
 use crate::status::StatusModel;
 use crate::status::action_label;
 use crate::theme;
+use crate::theme::ADDED;
+use crate::theme::icon_button;
+use crate::theme::nav_tab;
+use crate::theme::tag_label;
 use crate::worker::Change;
 use crate::worker::StatusRequest;
 use crate::worker::absolute_path;
@@ -85,9 +91,6 @@ const MERGED_LIMIT: u32 = 200;
 
 /// Why what needs a remote is off for a repository with only local data.
 const NO_REMOTE: &str = "This repository has only local data: there is no remote";
-
-/// The colour of added lines and files.
-const ADDED: egui::Color32 = egui::Color32::from_rgb(0x3f, 0xa3, 0x4d);
 
 /// One repository instance and its status.
 #[lore_macro::test_pub]
@@ -339,6 +342,9 @@ impl Instance {
     pub fn focused(&mut self, shown: bool) {
         self.live.focused();
         self.scan_pending |= shown && self.opened;
+        if shown && !self.opened {
+            self.home.reread();
+        }
     }
 
     /// Reads the status and every view the tab has read before, as Refresh does.
@@ -564,12 +570,17 @@ impl Instance {
         self.instance_path.trim()
     }
 
-    /// The tab's label: the working tree's directory name.
+    /// The tab holds a repository, rather than the home page.
+    pub fn opened(&self) -> bool {
+        self.opened
+    }
+
+    /// The tab's label: the working tree's directory name, or the home page's.
     pub fn title(&self) -> String {
-        let path = self.path().trim_end_matches(['/', '\\']);
-        match path.rsplit(['/', '\\']).next() {
-            Some(name) if !name.is_empty() => name.to_owned(),
-            _ => "New instance".to_owned(),
+        if self.opened {
+            folder_name(self.path()).to_owned()
+        } else {
+            "Home".to_owned()
         }
     }
 
@@ -762,95 +773,88 @@ impl Instance {
         }
     }
 
-    /// The repository's header, as Epic's client lays it out: a breadcrumb back to the
-    /// repositories, the branch switcher, Sync, Push and the view, with the settings menu at the
-    /// right; then the repository's name and state, and the tabs of its views.
+    /// The repository's header: the way back to the repositories, the repository's name and
+    /// state, and from the right the settings menu, Push, Sync and the branch switcher; then the
+    /// tabs of its views.
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let idle = !self.status.is_running() && !self.path().is_empty();
         let local_only = self.status.local_only();
         let mut change = None;
         let mut refresh = None;
         ui.horizontal(|ui| {
-            let home = ui
-                .add(egui::Button::new(egui::RichText::new("Repositories").weak()).frame(false))
-                .on_hover_text("Back to the repositories");
-            if home.clicked() {
+            if icon_button(ui, Icon::Back, "Back to the repositories").clicked() {
                 self.unsubscribe();
                 self.opened = false;
+                self.home.reread();
                 return;
             }
-            ui.weak("›");
-            ui.label(self.title());
-            ui.add_space(12.0);
-            if let Some(name) = self.branch_switcher(ui, idle) {
-                change = Some(Change::Switch(name));
-            }
-            if ui
-                .add_enabled(idle, egui::Button::new("⟳ Sync"))
-                .on_hover_text("Bring the working tree to the branch tip, merging if it diverged")
-                .clicked()
-            {
-                change = Some(Change::Sync(String::new()));
-            }
-            if ui
-                .add_enabled(idle && !local_only, egui::Button::new("⇡ Push"))
-                .on_hover_text("Push the branch's revisions to the remote")
-                .on_disabled_hover_text(NO_REMOTE)
-                .clicked()
-            {
-                change = Some(Change::Push);
-            }
-            if self.custom_view {
-                let pill = ui
-                    .add(egui::Button::new("👁 Custom view").corner_radius(12))
+            ui.label(theme::semibold(self.title(), 17.0));
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let settings = icon_button(ui, Icon::Settings, "Settings");
+                egui::Popup::menu(&settings).show(|ui| {
+                    self.settings_menu(ui, idle, local_only, &mut change, &mut refresh);
+                });
+                let push = egui::Button::new((Icon::Up.atom(), "Push"));
+                if ui
+                    .add_enabled(idle && !local_only, push)
+                    .on_hover_text("Push the branch's revisions to the remote")
+                    .on_disabled_hover_text(if local_only { NO_REMOTE } else { "Working…" })
+                    .clicked()
+                {
+                    change = Some(Change::Push);
+                }
+                let sync = egui::Button::new((Icon::Refresh.atom(), "Sync"));
+                if ui
+                    .add_enabled(idle, sync)
                     .on_hover_text(
+                        "Bring the working tree to the branch tip, merging if it diverged",
+                    )
+                    .clicked()
+                {
+                    change = Some(Change::Sync(String::new()));
+                }
+                if let Some(name) = self.branch_switcher(ui, idle) {
+                    change = Some(Change::Switch(name));
+                }
+                if self.custom_view {
+                    let view = egui::Button::new((Icon::Eye.atom(), "Custom view"));
+                    let view = ui.add(view).on_hover_text(
                         "The working tree holds only the paths the view keeps; click to edit it",
                     );
-                if pill.clicked() {
-                    self.edit_view();
+                    if view.clicked() {
+                        self.edit_view();
+                    }
                 }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(!self.path().is_empty(), |ui| {
-                    ui.menu_button("⚙", |ui| {
-                        self.settings_menu(ui, idle, local_only, &mut change, &mut refresh);
-                    })
-                    .response
-                    .on_hover_text("Settings");
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    self.summary(ui);
                 });
-                if local_only {
-                    ui.weak("Local only").on_hover_text(NO_REMOTE);
-                } else if let Some(user) = &self.status.user {
-                    ui.weak(&user.name).on_hover_text("Signed in");
-                }
             });
         });
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.heading(egui::RichText::new(self.title()).strong().size(22.0));
-            ui.add_space(8.0);
-            self.summary(ui);
-        });
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
+        theme::nav_bar(ui, |ui| {
             let browsing = matches!(self.view, View::Files | View::Changes);
-            if nav_tab(ui, "📁 File browser", browsing).clicked() && self.view != View::Files {
+            let files = nav_tab(ui, Some(Icon::Folder), "File browser", None, browsing);
+            if files.clicked() && self.view != View::Files {
                 self.view = View::Files;
                 self.reread_selected(ui.ctx());
             }
-            if nav_tab(ui, "◉ Revisions", self.view == View::History).clicked() {
+            let history = self.view == View::History;
+            if nav_tab(ui, Some(Icon::Revision), "Revisions", None, history).clicked() {
                 self.view = View::History;
                 if self.history.progress == Progress::Idle {
                     self.load_history(ui.ctx());
                 }
             }
-            if nav_tab(ui, "🔀 Branches", self.view == View::Branches).clicked() {
+            let branches = self.view == View::Branches;
+            if nav_tab(ui, Some(Icon::Branch), "Branches", None, branches).clicked() {
                 self.view = View::Branches;
                 if self.branches.progress == Progress::Idle {
                     self.load_branches(ui.ctx());
                 }
             }
-            if nav_tab(ui, "🔒 Locks", self.view == View::Locks).clicked() {
+            let locks = self.view == View::Locks;
+            if nav_tab(ui, Some(Icon::Lock), "Locks", None, locks).clicked() {
                 self.view = View::Locks;
                 if self.locks.progress == Progress::Idle {
                     self.load_locks(ui.ctx());
@@ -951,7 +955,10 @@ impl Instance {
             ui.weak(revision.remote.label());
         }
         if let Some(updated) = self.updated {
-            let updated = format!("· updated {}", updated.format("%H:%M:%S"));
+            if self.status.revision.is_some() {
+                ui.weak("·");
+            }
+            let updated = format!("updated {}", updated.format("%H:%M:%S"));
             match &self.live.live {
                 Live::On => {
                     ui.weak(format!("{updated} · live"))
@@ -1172,7 +1179,10 @@ impl Instance {
         for section in sections {
             ui.push_id(section.title(), |ui| {
                 let count = self.status.files(section).len();
-                ui.strong(format!("{} ({count})", section.title()));
+                ui.label(theme::semibold(
+                    format!("{} ({count})", section.title()),
+                    13.5,
+                ));
                 ui.horizontal_wrapped(|ui| {
                     change = change.take().or(self.section_actions(ui, section));
                 });
@@ -1276,11 +1286,10 @@ impl Instance {
             Some(revision) => format!("Commit to {}", revision.branch),
             None => "Commit".to_owned(),
         };
+        let size = egui::vec2(ui.available_width(), 32.0);
         let commit = ui
-            .add_enabled(
-                ready,
-                theme::primary(label, ready).min_size(egui::vec2(ui.available_width(), 28.0)),
-            )
+            .vertical_centered(|ui| theme::primary(ui, label, ready, size))
+            .inner
             .on_disabled_hover_text("Stage files and write a summary to commit");
         if commit.clicked() {
             let message = commit_message(&self.commit_summary, &self.commit_description);
@@ -1296,28 +1305,16 @@ impl Instance {
             self.commit_box(ui);
             ui.add_space(6.0);
         });
-        ui.add_space(6.0);
-        let back = ui.add(
-            egui::Button::new(egui::RichText::new("← Back to file browser").weak()).frame(false),
-        );
-        if back.clicked() {
-            self.view = View::Files;
-            self.reread_selected(ui.ctx());
-        }
         ui.horizontal(|ui| {
+            if icon_button(ui, Icon::Back, "Back to file browser").clicked() {
+                self.view = View::Files;
+                self.reread_selected(ui.ctx());
+            }
             ui.heading("Changes");
-            tag_label(ui, &self.changed().to_string(), theme::TEXT_WEAK);
+            tag_label(ui, &self.status.changed().to_string(), theme::TEXT_WEAK);
         });
         ui.separator();
         self.files(ui);
-    }
-
-    /// How many files the instance's status lists, in all its sections.
-    fn changed(&self) -> usize {
-        Section::ALL
-            .into_iter()
-            .map(|section| self.status.files(section).len())
-            .sum()
     }
 
     /// Asks the user to confirm a revert, which discards changes the library cannot restore.
@@ -1392,7 +1389,7 @@ impl Instance {
             _ => return,
         };
         let mut answer = None;
-        let modal = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+        let modal = theme::modal(ctx, "confirm").show(ctx, |ui| {
             ui.heading(heading);
             ui.label(detail);
             ui.horizontal(|ui| {
@@ -1435,10 +1432,11 @@ impl Instance {
             }
             return;
         }
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.add_space(4.0);
+        // The line under the tabs ends the header.
+        let toolbar = egui::Panel::top("toolbar").show_separator_line(false);
+        toolbar.show(ui, |ui| {
+            ui.add_space(6.0);
             self.toolbar(ui);
-            ui.add_space(4.0);
         });
         let refused = self
             .status
@@ -1505,15 +1503,14 @@ impl Instance {
             }
             View::Files => {
                 sidebar("tree").show(ui, |ui| {
-                    let changed = self.changed();
+                    let changed = self.status.changed();
                     egui::Panel::bottom("tree_footer").show(ui, |ui| {
                         ui.add_space(6.0);
+                        let label = format!("Commit changes ({changed})");
+                        let size = egui::vec2(ui.available_width(), 32.0);
                         let commit = ui
-                            .add_enabled(
-                                changed > 0,
-                                theme::primary(format!("Commit changes ({changed})"), changed > 0)
-                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
-                            )
+                            .vertical_centered(|ui| theme::primary(ui, label, changed > 0, size))
+                            .inner
                             .on_disabled_hover_text("No changes to commit");
                         if commit.clicked() {
                             self.view = View::Changes;
@@ -1563,7 +1560,7 @@ impl Instance {
             return;
         };
         let mut answer = None;
-        let modal = egui::Modal::new(egui::Id::unique("view")).show(ctx, |ui| {
+        let modal = theme::modal(ctx, "view").show(ctx, |ui| {
             ui.heading("Edit view");
             ui.label(
                 "One rule per line, as in .gitignore: a path a rule matches is left out of the \
@@ -1662,10 +1659,8 @@ impl Instance {
             row.col(|ui| {
                 let expanded = history.expanded.contains(&index);
                 if revision.has_description() {
-                    let arrow = ui
-                        .add(egui::Button::new(if expanded { "▾" } else { "▸" }).frame(false))
-                        .on_hover_text("Show or hide the description");
-                    if arrow.clicked() {
+                    let chevron = chevron(expanded);
+                    if icon_button(ui, chevron, "Show or hide the description").clicked() {
                         toggled = Some(index);
                     }
                 }
@@ -1734,7 +1729,7 @@ impl Instance {
                 "" => format!("{current} (current)"),
                 name => name.to_owned(),
             };
-            egui::ComboBox::from_id_salt("history-branch")
+            theme::combo_box("history-branch")
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut branch, String::new(), format!("{current} (current)"));
@@ -1784,7 +1779,7 @@ impl Instance {
         let mut clicked = None;
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("Revision {}", revision.number));
+            ui.heading(format!("Revision {}", revision.number));
             ui.weak(&revision.revision);
         });
         for parent in &revision.parents {
@@ -1874,7 +1869,7 @@ impl Instance {
             let entered = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.label("from");
             let current = self.current_branch().to_owned();
-            egui::ComboBox::from_id_salt("new-branch-parent")
+            theme::combo_box("new-branch-parent")
                 .selected_text(match self.new_branch_parent.as_str() {
                     "" => format!("{current} (current)"),
                     parent => parent.to_owned(),
@@ -1977,12 +1972,14 @@ impl Instance {
                     row.set_selected(branches.selected == Some(index));
                     row.col(|ui| {
                         if branch.current {
-                            ui.strong("●").on_hover_text("The current branch");
+                            Icon::Check
+                                .show(ui, 13.0, ADDED)
+                                .on_hover_text("The current branch");
                         }
                     });
                     row.col(|ui| {
                         if branch.current {
-                            ui.strong(&branch.name);
+                            ui.label(theme::semibold(&branch.name, 13.5));
                         } else {
                             ui.label(&branch.name);
                         }
@@ -2034,7 +2031,7 @@ impl Instance {
         let staged = !self.status.files(Section::Staged).is_empty();
         let mut picked = None;
         ui.add_enabled_ui(idle && !staged, |ui| {
-            egui::ComboBox::from_id_salt("toolbar-branch")
+            theme::combo_box("toolbar-branch")
                 .selected_text(&current)
                 .show_ui(ui, |ui| {
                     for name in self.branches.names() {
@@ -2339,16 +2336,18 @@ impl Instance {
                     row.col(|ui| {
                         ui.add_space(entry.depth as f32 * 14.0);
                         if entry.folder {
-                            ui.label(if entry.expanded { "▾" } else { "▸" });
+                            chevron(entry.expanded).show(ui, 12.0, theme::TEXT_WEAK);
+                            Icon::Folder.show(ui, 14.0, theme::TEXT_WEAK);
                             ui.label(entry.name());
                             if let Some(mark) = entry.mark {
                                 mark_label(ui, mark);
                             } else if entry.holds_changes {
-                                ui.colored_label(warn, "●")
-                                    .on_hover_text("Holds changed files");
+                                dot(ui, warn).on_hover_text("Holds changed files");
                             }
                         } else {
-                            ui.add_space(14.0);
+                            // As wide as a folder's chevron.
+                            ui.add_space(12.0 + ui.spacing().item_spacing.x);
+                            Icon::File.show(ui, 14.0, theme::TEXT_WEAK);
                             ui.label(entry.name());
                             if let Some(mark) = entry.mark {
                                 mark_label(ui, mark);
@@ -2605,30 +2604,30 @@ impl Instance {
     }
 }
 
-/// Draws one row of the history's graph into its cell: the lines through the row, each in its
-/// lane's colour, and the revision's node.
+/// The icon of a row that shows or hides what it holds.
+fn chevron(expanded: bool) -> Icon {
+    if expanded {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    }
+}
+
+/// A small filled circle, as a label.
+fn dot(ui: &mut egui::Ui, colour: egui::Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.0, colour);
+    response
+}
+
 /// A table whose cells lay their widgets out in a row, centred on the row's height: by default a
 /// cell stacks them, so an indent or a second label falls out of a one-line row.
 fn rows_table(ui: &mut egui::Ui) -> TableBuilder<'_> {
     TableBuilder::new(ui).cell_layout(egui::Layout::left_to_right(egui::Align::Center))
 }
 
-/// A tab of the repository's views: its label, strong and underlined in the accent when active.
-fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let text = egui::RichText::new(label);
-    let text = if active { text.strong() } else { text.weak() };
-    let response = ui.add(egui::Button::new(text).frame(false));
-    if active {
-        let rect = response.rect;
-        ui.painter().hline(
-            rect.x_range(),
-            rect.bottom() + 2.0,
-            egui::Stroke::new(2.0, theme::ACCENT),
-        );
-    }
-    response
-}
-
+/// Draws one row of the history's graph into its cell: the lines through the row, each in its
+/// lane's colour, and the revision's node.
 fn graph_cell(ui: &mut egui::Ui, graph: &GraphRow) {
     const COLOURS: [egui::Color32; 6] = [
         egui::Color32::from_rgb(0x4c, 0x8b, 0xf5),
@@ -2725,17 +2724,6 @@ fn merge_check_summary(check: &MergeCheck) -> String {
             summary
         }
     }
-}
-
-/// A short word in a coloured frame, such as a branch's tag.
-fn tag_label(ui: &mut egui::Ui, tag: &str, colour: egui::Color32) {
-    egui::Frame::new()
-        .stroke(egui::Stroke::new(1.0, colour))
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(4, 0))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(tag).small().color(colour));
-        });
 }
 
 /// A file's change as a letter in its colour, with the change named on hover.

@@ -308,6 +308,11 @@ impl StatusModel {
         &self.sections[section.index()]
     }
 
+    /// How many files the status lists, in all its sections.
+    pub fn changed(&self) -> usize {
+        self.sections.iter().map(Vec::len).sum()
+    }
+
     pub fn is_running(&self) -> bool {
         self.progress == Progress::Running
     }

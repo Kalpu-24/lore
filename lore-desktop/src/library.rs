@@ -115,6 +115,25 @@ pub fn check_repository_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The last segment of a path, or of a repository's name on its remote.
+pub fn folder_name(path: &str) -> &str {
+    let path = path.trim_end_matches(['/', '\\']);
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The indexes of the `names`, paths or repository names, that contain `query` whatever its case,
+/// in their order, or by their last segment when `by_name`.
+pub fn matching(names: &[String], query: &str, by_name: bool) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let mut found: Vec<usize> = (0..names.len())
+        .filter(|&index| names[index].to_lowercase().contains(&query))
+        .collect();
+    if by_name {
+        found.sort_by_cached_key(|&index| folder_name(&names[index]).to_lowercase());
+    }
+    found
+}
+
 /// The folders in a working tree's root that hold Lore's own data: `.lore`, or the `.urc` older
 /// instances have.
 pub const METADATA_FOLDERS: [&str; 2] = [".lore", ".urc"];

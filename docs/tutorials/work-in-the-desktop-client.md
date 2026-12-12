@@ -33,7 +33,7 @@ refresh on its own when someone else pushes.
    ```
 
    Switch back to the client, which scans for changes when its window gains focus (if it kept
-   focus, choose **Scan for changes** from the settings menu, **⚙**). `hello.txt` appears in the
+   focus, choose **Scan for changes** from the settings menu beside **Push**). `hello.txt` appears in the
    tree, marked as added. Press **Commit changes (1)** under the tree. The sidebar now lists the
    changes, with `hello.txt` under **Not staged**. Press **Stage all**, and it moves to **Staged**;
    ticking or clearing a file's checkbox stages or unstages that file alone. Type a **Summary**,
@@ -52,13 +52,13 @@ refresh on its own when someone else pushes.
    Press **Commit changes (1)** and click the `hello.txt` row. Beside the sidebar the client shows
    the working tree against the current revision: the added line is green on the right. Press
    **Stage 1 selected**, then commit with the summary `Say hello again`, and press
-   **← Back to file browser**.
+   the back arrow beside **Changes**.
 
    Press **Revisions**. Both revisions are listed, newest first. Click the newest, then click
    `hello.txt` under **Files changed** to see what that revision changed against its parent.
 
 5. **Branch and merge with a conflict.** Press **Branches**, type `feature` in the name field and
-   press **Create**. The client switches to the new branch, and marks it with a dot. Change the file
+   press **Create**. The client switches to the new branch, and marks it with a tick. Change the file
    and commit it on `feature`:
 
    ```bash

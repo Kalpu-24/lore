@@ -59,7 +59,7 @@ fn remembered_instances_open_as_tabs_with_the_opened_one_active() {
 #[test]
 fn no_instances_open_one_empty_tab_and_none_is_remembered() {
     let app = LoreDesktop::new(Vec::new(), None);
-    assert_eq!(titles(&app), ["New instance"]);
+    assert_eq!(titles(&app), ["Home"]);
     assert!(app.open_paths().is_empty());
 }
 
@@ -76,7 +76,7 @@ fn closing_a_tab_keeps_the_active_one_in_view() {
     assert_eq!(app.active, 0);
     // Closing the only tab leaves an empty one.
     app.close(0);
-    assert_eq!(titles(&app), ["New instance"]);
+    assert_eq!(titles(&app), ["Home"]);
     assert_eq!(app.active, 0);
 }
 
@@ -100,6 +100,7 @@ fn focus_scans_the_open_tab_in_view_alone() {
 /// mean time of a frame.
 fn draw(app: &mut LoreDesktop, frames: u32) -> (usize, Duration) {
     let ctx = egui::Context::default();
+    lore_desktop::theme::apply(&ctx);
     let input = || egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,

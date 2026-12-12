@@ -34,8 +34,8 @@ instance to open.
    target/release/lore-desktop ~/my-project
    ```
 
-   Or start the client with no path and, under **Add an existing repository**, press
-   **Choose folder…** and pick the instance's root folder.
+   Or start the client with no path, press **Add existing** on the home page, and pick the
+   instance's root folder.
 
 3. **Open more instances.** Press **+** beside the tabs for another tab, and **×** to close one. The
    client remembers the open instances when it closes, and opens them again next time. It keeps them

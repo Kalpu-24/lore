@@ -4,8 +4,10 @@
 
 use eframe::egui;
 
+use crate::icon::Icon;
 use crate::instance::Instance;
 use crate::library::Library;
+use crate::theme;
 
 /// The key the open instances are stored under, in eframe's per-user storage.
 const OPEN_INSTANCES: &str = "open_instances";
@@ -75,23 +77,45 @@ impl LoreDesktop {
         let mut close = None;
         ui.horizontal_wrapped(|ui| {
             for (index, tab) in self.tabs.iter().enumerate() {
-                let title = ui
-                    .selectable_label(index == self.active, tab.title())
-                    .on_hover_text(tab.path());
-                if title.clicked() {
-                    self.active = index;
-                }
-                let close_button = egui::Button::new(egui::RichText::new("×").weak()).frame(false);
-                if ui.add(close_button).on_hover_text("Close").clicked() {
-                    close = Some(index);
-                }
-                ui.add_space(8.0);
+                let active = index == self.active;
+                let (fill, colour) = if active {
+                    (theme::PRESSED, theme::TEXT)
+                } else {
+                    (egui::Color32::TRANSPARENT, theme::TEXT_WEAK)
+                };
+                egui::Frame::new()
+                    .fill(fill)
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(4, 2))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.visuals_mut().override_text_color = Some(colour);
+                        let icon = if tab.opened() {
+                            Icon::Folder
+                        } else {
+                            Icon::Home
+                        };
+                        let title = egui::Button::new((icon.atom(), tab.title())).frame(false);
+                        let title = ui.add(title);
+                        title.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::Tab, true, active, tab.title())
+                        });
+                        let title = if tab.opened() {
+                            title.on_hover_text(tab.path())
+                        } else {
+                            title
+                        };
+                        if title.clicked() {
+                            self.active = index;
+                        }
+                        if theme::icon_button(ui, Icon::Close, "Close").clicked() {
+                            close = Some(index);
+                        }
+                    });
             }
-            if ui
-                .button("+")
-                .on_hover_text("Open, create or clone another repository")
-                .clicked()
-            {
+            let add =
+                theme::icon_button(ui, Icon::Plus, "Open, create or clone another repository");
+            if add.clicked() {
                 self.tabs.push(Instance::new(String::new()));
                 self.active = self.tabs.len() - 1;
             }
@@ -132,8 +156,8 @@ impl LoreDesktop {
         }
         // The tabs sit on the window's darkest shade, above the repository's panels.
         let frame = egui::Frame::new()
-            .fill(crate::theme::BACKGROUND)
-            .inner_margin(egui::Margin::symmetric(8, 4));
+            .fill(theme::BACKGROUND)
+            .inner_margin(egui::Margin::symmetric(10, 6));
         egui::Panel::top("tabs")
             .frame(frame)
             .show(ui, |ui| self.tab_bar(ui));

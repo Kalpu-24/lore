@@ -8,6 +8,7 @@ mod conflict;
 mod diff;
 mod files;
 mod history;
+mod home;
 mod library;
 mod locks;
 mod notify;
