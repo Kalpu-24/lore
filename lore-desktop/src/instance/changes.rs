@@ -8,8 +8,10 @@ use std::collections::HashSet;
 use eframe::egui;
 use lore::interface::LoreFileAction;
 
+use super::BEHIND;
 use super::Instance;
 use super::NO_REMOTE;
+use super::SYNCING;
 use super::View;
 use super::parts::ANYONE;
 use super::parts::CONTEXT;
@@ -62,7 +64,7 @@ pub enum FileAction {
     Lock,
     Unlock,
     /// Return a settled file to conflict.
-    Unresolve,
+    Unsettle,
     Ignore(IgnoreFile),
     History,
     Reveal,
@@ -386,15 +388,11 @@ impl Instance {
             );
         }
         if resolved {
-            let label = "Return to conflict";
-            item(
-                ui,
-                Icon::Warning,
-                label,
-                idle,
-                "Working…",
-                FileAction::Unresolve,
-            );
+            let label = "Return to conflict…";
+            let syncing = self.syncing();
+            let why = if syncing { SYNCING } else { "Working…" };
+            let on = idle && !syncing;
+            item(ui, Icon::Warning, label, on, why, FileAction::Unsettle);
         }
         if !folder {
             let why = if local_only { NO_REMOTE } else { "Working…" };
@@ -469,7 +467,7 @@ impl Instance {
                     self.run(ctx, false, Change::Unlock { branch, paths });
                 }
             }
-            FileAction::Unresolve => self.run(ctx, false, Change::Unresolve(paths)),
+            FileAction::Unsettle => self.pending_confirm = Some(Change::Restart(paths)),
             FileAction::Ignore(file) => match add_ignore_rule(self.tree.root(), file, path, folder)
             {
                 Ok(()) => self.run(ctx, true, Change::None),
@@ -501,7 +499,10 @@ impl Instance {
         let added = mark.is_none_or(|mark| mark.action == LoreFileAction::Add);
         match &file.preview {
             Preview::Text(_) | Preview::Missing if !added => {
-                self.open_diff(ctx, path, "", "", CONTEXT);
+                // One shown whole stays so when it is read again.
+                let shown = self.shown_diff().filter(|diff| diff.path == path);
+                let context = shown.map_or(CONTEXT, |diff| diff.context);
+                self.open_diff(ctx, path, "", "", context);
             }
             _ => self.close_diff(),
         }
@@ -626,9 +627,12 @@ impl Instance {
         let staged = self.status.files(Section::Staged).len();
         let conflicts = !self.status.files(Section::Unmerged).is_empty();
         let message = self.commit_message.trim().to_owned();
-        let ready = staged > 0 && !conflicts && !message.is_empty() && self.idle();
+        let latest = self.at_latest();
+        let ready = staged > 0 && !conflicts && latest && !message.is_empty() && self.idle();
         let hint = if conflicts {
             "Settle the conflicts first"
+        } else if !latest && self.idle() {
+            BEHIND
         } else if !self.idle() {
             "Working…"
         } else if staged == 0 {
@@ -662,7 +666,7 @@ impl Instance {
                     if both.clicked() {
                         change = Some(Change::Several(vec![
                             Change::Commit(message.clone()),
-                            Change::Push(String::new()),
+                            self.push(),
                         ]));
                     }
                 });
@@ -693,10 +697,10 @@ impl Instance {
         ui.add_space(8.0);
         let listing = &self.lists.latest;
         let mut clicked = None;
-        let unread = self.history.revisions.is_empty();
-        if list_progress(ui, &self.history.progress, unread) {
+        let empty = listing.rows.is_empty();
+        if list_progress(ui, &self.history.progress, empty) {
             // The list says where its read stands.
-        } else if listing.rows.is_empty() {
+        } else if empty {
             inset(ui, |ui| {
                 theme::line(ui, "No commits yet", theme::TEXT_WEAK);
             });

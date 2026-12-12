@@ -37,10 +37,9 @@ fn on(branch: &str, row: RevisionRow) -> RevisionRow {
 }
 
 fn model(revisions: Vec<RevisionRow>) -> HistoryModel {
-    HistoryModel {
-        revisions,
-        ..Default::default()
-    }
+    let mut model = HistoryModel::default();
+    model.list(revisions);
+    model
 }
 
 /// The graph's rows, each as its node's lane and its lines as (from, to).
@@ -167,16 +166,60 @@ fn revisions_are_told_apart_by_the_branches_that_hold_them() {
         on("main", node("b", &["a"])),
         on("main", node("a", &[])),
     ]);
-    assert_eq!(model.held_by("c"), [true, false, false, true, true, true]);
-    assert_eq!(model.held_by("elsewhere"), [false; 6]);
+    let main = model.held_by("c").unwrap();
+    assert_eq!(main, [true, false, false, true, true, true]);
+    // Of a revision that isn't listed, nothing can be told.
+    assert!(model.held_by("elsewhere").is_none());
+    assert!(model.beyond("elsewhere", &main).is_none());
 
-    assert_eq!(model.beyond("y2", Some("c")), ["y2", "y1"]);
-    assert!(model.beyond("x", Some("c")).is_empty());
-    assert_eq!(model.beyond("c", Some("a")), ["c", "b"]);
-    // With no base, the branch's own revisions.
-    assert_eq!(model.beyond("y2", None), ["y2", "y1"]);
-    // Against a revision that isn't listed, nothing can be told.
-    assert!(model.beyond("y2", Some("elsewhere")).is_empty());
+    let beyond = |tip, held: &[bool]| {
+        let found = model.beyond(tip, held).unwrap();
+        (found.revisions.join(" "), found.more)
+    };
+    assert_eq!(beyond("y2", &main), ("y2 y1".to_owned(), false));
+    assert_eq!(beyond("x", &main), (String::new(), false));
+    let first = model.held_by("a").unwrap();
+    assert_eq!(beyond("c", &first), ("c b".to_owned(), false));
+    assert_eq!(beyond("c", &[false; 6]), ("c b a".to_owned(), false));
+}
+
+#[test]
+fn a_walk_follows_the_other_side_of_a_syncs_merge_but_not_of_a_branchs() {
+    // A sync of a diverged branch puts the remote's revision first and the local one second.
+    let mut revisions = vec![
+        node("sync", &["remote", "local2"]),
+        node("local2", &["local1", "other"]),
+        node("local1", &["base"]),
+        node("remote", &["base"]),
+        node("other", &["base"]),
+        node("base", &[]),
+    ];
+    for row in &mut revisions {
+        row.branch = if row.revision == "other" {
+            "art"
+        } else {
+            "main"
+        }
+        .to_owned();
+    }
+    let model = model(revisions);
+    let remote = model.held_by("remote").unwrap();
+    let found = model.beyond("sync", &remote).unwrap();
+    assert_eq!(found.revisions, ["sync", "local2", "local1"]);
+    assert!(!found.more);
+}
+
+#[test]
+fn a_walk_past_the_oldest_revision_read_says_there_may_be_more() {
+    let model = model(vec![node("d", &["c"]), node("c", &["b"])]);
+    let found = model.beyond("d", &[false; 2]).unwrap();
+    assert_eq!(found.revisions, ["d", "c"]);
+    assert!(found.more);
+    assert_eq!(found.count().to_string(), "2+");
+
+    // The other side of a merge that was not read may be the branch's own.
+    let model = self::model(vec![node("m", &["a", "elsewhere"]), node("a", &[])]);
+    assert!(model.beyond("m", &[false, true]).unwrap().more);
 }
 
 #[test]

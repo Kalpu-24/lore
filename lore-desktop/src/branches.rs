@@ -23,6 +23,8 @@ pub struct BranchRow {
     pub remote: Option<String>,
     /// The id of the branch it was created from; empty for the default branch.
     pub parent: String,
+    /// The revision it was created at, which `parent` holds too; empty for the default branch.
+    pub point: String,
     pub creator: String,
     /// When it was created, in milliseconds since the Unix epoch; 0 where that isn't recorded.
     pub created: u64,
@@ -64,6 +66,7 @@ impl BranchMessage {
                     local,
                     remote,
                     parent: parent.map_or_else(String::new, |point| point.branch.to_string()),
+                    point: parent.map_or_else(String::new, |point| point.revision.to_string()),
                     creator: data.creator.as_str().to_owned(),
                     created: data.created,
                 }))
@@ -128,6 +131,11 @@ impl BranchModel {
     /// The branch called `name`, if it is listed.
     pub fn named(&self, name: &str) -> Option<&BranchRow> {
         self.rows.iter().find(|row| row.name == name)
+    }
+
+    /// The repository's default branch.
+    pub fn default_row(&self) -> Option<&BranchRow> {
+        self.rows.iter().find(|row| row.default)
     }
 
     /// The name of each branch, in order.

@@ -80,8 +80,8 @@ refresh on its own when someone else pushes.
 
    > [!TIP]
    > Press **Edit by hand** to write the result yourself, or use **Use one side for all** to settle
-   > every file at once. A file settled by mistake goes back with **Return to conflict** from its
-   > menu, on a right-click.
+   > every file at once. To settle a file again from the start, choose **Return to conflict** from
+   > its menu, on a right-click. The client asks first, since it discards how the file was settled.
 
    > [!TIP]
    > To back out of a merge, press **Cancel merge** beside **Finish merge**. The client asks first,

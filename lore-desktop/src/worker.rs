@@ -8,8 +8,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
@@ -23,8 +21,8 @@ use lore::branch::LoreBranchMergeAbortArgs;
 use lore::branch::LoreBranchMergeResolveArgs;
 use lore::branch::LoreBranchMergeResolveMineArgs;
 use lore::branch::LoreBranchMergeResolveTheirsArgs;
+use lore::branch::LoreBranchMergeRestartArgs;
 use lore::branch::LoreBranchMergeStartArgs;
-use lore::branch::LoreBranchMergeUnresolveArgs;
 use lore::branch::LoreBranchProtectArgs;
 use lore::branch::LoreBranchPushArgs;
 use lore::branch::LoreBranchSwitchArgs;
@@ -72,15 +70,14 @@ pub enum Change {
     /// Bring the instance to this revision of its branch, or to the branch's tip when empty,
     /// merging when local and remote have diverged.
     Sync(String),
-    /// Bring the instance to its branch's tip, discarding local modifications in the way.
-    ForceSync,
     /// Bring the instance to its branch's tip under a view filter of these rules, which
     /// exclude as `.gitignore` does; empty rules keep everything.
     SetView(String),
-    /// Push the branch of this name and its revisions to the remote; empty for the current one.
+    /// Push the branch of this name and its revisions to the remote. The library takes an unnamed
+    /// branch to end at the instance's revision, and drops what the branch holds after it.
     Push(String),
-    /// Push the current branch even where the remote's has moved on, replacing it.
-    ForcePush,
+    /// Push the branch of this name even where the remote's has moved on, replacing it.
+    ForcePush(String),
     /// Sign in to the instance's remote in the browser.
     LogIn,
     /// Remove every stored identity for the instance's auth service.
@@ -105,14 +102,15 @@ pub enum Change {
     Unprotect(String),
     /// Merge the branch of this name into the current one, committing when nothing conflicts.
     Merge(String),
-    /// Resolve these conflicted paths by keeping the current branch's side.
+    /// Resolve these conflicted paths with the side the library merges into: the current branch's,
+    /// or the remote's where a sync merges.
     KeepMine(Vec<String>),
-    /// Resolve these conflicted paths by taking the incoming branch's side.
+    /// Resolve these conflicted paths with the side the library merges from.
     KeepTheirs(Vec<String>),
     /// Resolve these conflicted paths with what the working tree holds.
     Resolve(Vec<String>),
-    /// Return these resolved paths to conflict.
-    Unresolve(Vec<String>),
+    /// Merge these paths again, with their conflicts marked up as when the merge started.
+    Restart(Vec<String>),
     /// Abandon the merge in progress, returning the files to the current revision.
     AbortMerge,
     /// Lock these paths, relative to the instance's root, on the current branch.
@@ -139,6 +137,18 @@ pub enum Change {
 }
 
 impl Change {
+    /// Discard every change not committed, then bring the instance to its branch's tip as `Sync`
+    /// does. The library's own ways to force a sync don't do this: its `force` also drops the
+    /// commits the remote doesn't have, and its `reset` is passed over where the branch diverged.
+    pub fn force_sync() -> Self {
+        let root = || vec![String::new()];
+        Self::Several(vec![
+            Self::Unstage(root()),
+            Self::Revert(root()),
+            Self::Sync(String::new()),
+        ])
+    }
+
     /// The changes to make, one after the other.
     pub fn steps(&self) -> &[Self] {
         match self {
@@ -150,12 +160,24 @@ impl Change {
     /// Whether the change can start or end a merge. A merge with conflicts forgets the files
     /// marked as changed before it, so only a scan lists them.
     pub fn merges(&self) -> bool {
-        self.steps().iter().any(|step| {
-            matches!(
-                step,
-                Self::Merge(_) | Self::AbortMerge | Self::Sync(_) | Self::ForceSync
+        self.steps()
+            .iter()
+            .any(|step| matches!(step, Self::Merge(_) | Self::AbortMerge | Self::Sync(_)))
+    }
+
+    /// Whether the change can fail with some of the files already written.
+    fn writes_files(&self) -> bool {
+        self.merges()
+            || matches!(
+                self,
+                Self::Undo { .. }
+                    | Self::Switch { .. }
+                    | Self::SetView(_)
+                    | Self::Revert(_)
+                    | Self::KeepMine(_)
+                    | Self::KeepTheirs(_)
+                    | Self::Restart(_)
             )
-        })
     }
 }
 
@@ -173,8 +195,9 @@ pub struct StatusRequest {
 /// Runs a request on a thread of its own and passes each message it produces to `sink`, ending
 /// with one [`StatusMessage::Complete`].
 ///
-/// A change that fails ends the request with its error before [`StatusMessage::Begin`], so the
-/// view keeps the status it had. After a change, the status is read again rather than inferred.
+/// A change that fails with nothing made ends the request with its error before
+/// [`StatusMessage::Begin`], so the view keeps the status it had. After any other, the status is
+/// read again rather than inferred.
 pub fn spawn_status(
     request: StatusRequest,
     sink: impl Fn(StatusMessage) + Send + Sync + 'static,
@@ -265,7 +288,7 @@ fn run_request(request: StatusRequest, sink: impl Fn(StatusMessage) + Send + Syn
     for (made, step) in request.change.steps().iter().enumerate() {
         match run_step(&request.instance_path, globals.clone(), step, &sink) {
             Ok(()) => {}
-            Err(message) if made == 0 => {
+            Err(message) if made == 0 && !step.writes_files() => {
                 sink(StatusMessage::Complete(Err(message)));
                 return;
             }
@@ -312,7 +335,7 @@ fn run_step(
             std::fs::create_dir_all(instance_path)
                 .map_err(|err| format!("could not make {instance_path}: {err}"))?;
         }
-        Change::ForceSync | Change::ForcePush => globals.force = 1,
+        Change::ForcePush(_) => globals.force = 1,
         _ => {}
     }
     // The sync reads the view's rules from a file, removed once it has.
@@ -325,21 +348,29 @@ fn run_step(
         }
         _ => None,
     };
-    let changed = match change_command(instance_path, change.clone()) {
+    let (outcome, undo) = match change_command(instance_path, change.clone()) {
         Some(command) => run_change(globals.clone(), command, sink),
-        None => Ok(false),
+        None => (Ok(()), None),
     };
     if let Some(file) = view {
         let _ = std::fs::remove_file(file);
     }
-    let in_conflict = changed?;
-    if in_conflict && matches!(change, Change::Undo { .. }) {
-        run_change(globals, LoreRevisionRevertAbortArgs {}.into(), sink)?;
-        return Err(
-            "Later commits changed the same lines, so this commit can't be undone on its own. \
-             Nothing was changed."
-                .to_owned(),
-        );
+    let Some(in_conflict) = undo else {
+        return outcome;
+    };
+    // An undo that staged its changes without committing them would leave them in the way.
+    if in_conflict || outcome.is_err() {
+        let aborted = run_change(globals, LoreRevisionRevertAbortArgs {}.into(), sink).0;
+        let why = outcome.err().unwrap_or_else(|| {
+            "Later commits changed the same lines, so this commit can't be undone on its own"
+                .to_owned()
+        });
+        return Err(match aborted {
+            Ok(()) => format!("{why}. Nothing was changed."),
+            Err(error) => {
+                format!("{why}. The undo is left half made, as ending it failed: {error}")
+            }
+        });
     }
     Ok(())
 }
@@ -410,23 +441,13 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
             ..Default::default()
         }
         .into(),
-        Change::ForceSync => LoreRevisionSyncArgs {
-            reset: 1,
-            ..Default::default()
-        }
-        .into(),
         Change::SetView(_) => LoreRevisionSyncArgs {
             view: view_file(instance_path).to_string_lossy().as_ref().into(),
             ..Default::default()
         }
         .into(),
-        Change::Push(branch) => LoreBranchPushArgs {
+        Change::Push(branch) | Change::ForcePush(branch) => LoreBranchPushArgs {
             branch: branch.as_str().into(),
-            fast_forward_merge: 0,
-        }
-        .into(),
-        Change::ForcePush => LoreBranchPushArgs {
-            branch: LoreString::from(""),
             fast_forward_merge: 0,
         }
         .into(),
@@ -493,7 +514,7 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
         Change::KeepMine(list) => LoreBranchMergeResolveMineArgs { paths: paths(list) }.into(),
         Change::KeepTheirs(list) => LoreBranchMergeResolveTheirsArgs { paths: paths(list) }.into(),
         Change::Resolve(list) => LoreBranchMergeResolveArgs { paths: paths(list) }.into(),
-        Change::Unresolve(list) => LoreBranchMergeUnresolveArgs { paths: paths(list) }.into(),
+        Change::Restart(list) => LoreBranchMergeRestartArgs { paths: paths(list) }.into(),
         Change::AbortMerge => LoreBranchMergeAbortArgs {
             link: LoreString::from(""),
             ignore_links: 0,
@@ -539,29 +560,29 @@ fn change_command(instance_path: &str, change: Change) -> Option<LoreCommand> {
     })
 }
 
-/// Runs `command` to completion, passing its progress to `sink`. Returns whether it left an undo
-/// in conflict, or the error its `Complete` event reports.
-fn run_change(globals: LoreGlobalArgs, command: LoreCommand, sink: &Sink) -> Result<bool, String> {
-    let outcome = Arc::new(Mutex::new(Err(
-        "the call ended without reporting".to_owned()
-    )));
-    let in_conflict = Arc::new(AtomicBool::new(false));
-    let reported = Arc::clone(&outcome);
-    let conflicting = Arc::clone(&in_conflict);
+/// Runs `command` to completion, passing its progress to `sink`. Returns the outcome its
+/// `Complete` event reports and, once an undo has staged its changes, whether they conflict.
+fn run_change(
+    globals: LoreGlobalArgs,
+    command: LoreCommand,
+    sink: &Sink,
+) -> (Result<(), String>, Option<bool>) {
+    let unreported = Err("the call ended without reporting".to_owned());
+    let found = Arc::new(Mutex::new((unreported, None)));
+    let reported = Arc::clone(&found);
     let sink = Arc::clone(sink);
     let callback: Box<dyn Fn(&LoreEvent) + Send + Sync> = Box::new(move |event| {
         if let LoreEvent::RevertStartEnd(data) = event {
-            conflicting.store(data.has_conflicts != 0, Ordering::Relaxed);
+            reported.lock().1 = Some(data.has_conflicts != 0);
         }
         match StatusMessage::from_event(event) {
-            Some(StatusMessage::Complete(result)) => *reported.lock() = result,
+            Some(StatusMessage::Complete(result)) => reported.lock().0 = result,
             Some(message @ StatusMessage::Progress(..)) => sink(message),
             _ => {}
         }
     });
     run_command(globals, command, Some(callback));
-    let result = outcome.lock().clone();
-    result.map(|()| in_conflict.load(Ordering::Relaxed))
+    found.lock().clone()
 }
 
 /// Where a view's rules are written for the sync that applies them, one file per instance.

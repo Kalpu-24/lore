@@ -11,17 +11,22 @@ use lore_desktop::app::LoreDesktop;
 use lore_desktop::branches::BranchMessage;
 use lore_desktop::branches::BranchRow;
 use lore_desktop::conflict::ConflictEditor;
+use lore_desktop::conflict::Side;
 use lore_desktop::files::read_preview;
+use lore_desktop::history::Count;
 use lore_desktop::history::HistoryMessage;
 use lore_desktop::history::RevisionRow;
+use lore_desktop::instance::Instance;
 use lore_desktop::instance::OpenFile;
 use lore_desktop::instance::View;
 use lore_desktop::library::Library;
 use lore_desktop::status::FileRow;
+use lore_desktop::status::Progress;
 use lore_desktop::status::RemoteState;
 use lore_desktop::status::RevisionSummary;
 use lore_desktop::status::Section;
 use lore_desktop::status::StatusMessage;
+use lore_desktop::worker::Change;
 
 fn paths(list: &[&str]) -> Vec<String> {
     list.iter().map(|path| (*path).to_owned()).collect()
@@ -193,6 +198,335 @@ fn status_draws_only_the_rows_in_view() {
     );
 }
 
+/// This many commits, with none left unread.
+fn count(read: usize) -> Count {
+    Count { read, more: false }
+}
+
+/// A tab on `feature`, at its latest revision, with `main` beside it: `main` is a, b and c, and
+/// `feature` left it at b, where the history read of it starts unless `whole`.
+fn tab_on_feature(whole: bool) -> Instance {
+    let mut tab = Instance::new("instance".to_owned());
+    tab.status.revision = Some(RevisionSummary {
+        repository: String::new(),
+        branch: "feature".to_owned(),
+        revision_number: 4,
+        revision: "y".to_owned(),
+        local: "y".to_owned(),
+        pushed: None,
+        remote: RemoteState::NoBranch,
+        pending_merge: None,
+    });
+    let row = |revision: &str, parents: &[&str], branch: &str| RevisionRow {
+        revision: revision.to_owned(),
+        parents: paths(parents),
+        branch: branch.to_owned(),
+        ..Default::default()
+    };
+    let mut rows = vec![
+        row("y", &["x"], "feature-id"),
+        row("x", &["b"], "feature-id"),
+        row("c", &["b"], "main-id"),
+    ];
+    if whole {
+        rows.push(row("b", &["a"], "main-id"));
+        rows.push(row("a", &[], "main-id"));
+    }
+    tab.history.list(rows);
+    tab.branches.start();
+    for (name, latest, point) in [("main", "c", ""), ("feature", "y", "b")] {
+        tab.branches.apply(BranchMessage::Branch(BranchRow {
+            name: name.to_owned(),
+            id: format!("{name}-id"),
+            current: name == "feature",
+            default: name == "main",
+            local: Some(latest.to_owned()),
+            point: point.to_owned(),
+            ..Default::default()
+        }));
+    }
+    tab.branches.apply(BranchMessage::Complete(Ok(())));
+    tab.relist();
+    tab
+}
+
+#[test]
+fn a_branch_the_remote_lacks_has_only_its_own_commits_to_push() {
+    let mut tab = tab_on_feature(true);
+    assert_eq!(tab.lists.to_push, count(2));
+    assert_eq!(
+        tab.lists.unpushed,
+        HashSet::from(["x", "y"].map(String::from))
+    );
+
+    // One with no commit of its own yet is where it started, on main.
+    for row in &mut tab.branches.rows {
+        row.local = Some(if row.default { "c" } else { "b" }.to_owned());
+    }
+    let revision = tab.status.revision.as_mut().unwrap();
+    revision.local = "b".to_owned();
+    revision.revision = "b".to_owned();
+    tab.relist();
+    assert_eq!(tab.lists.to_push, count(0));
+}
+
+#[test]
+fn a_branch_is_compared_only_where_it_was_read_back_to_the_default_one() {
+    let apart = tab_on_feature(true).lists.apart.remove("feature");
+    assert_eq!(apart, Some((paths(&["y", "x"]), count(1))));
+    // main may hold its commits by a merge older than those read.
+    assert!(tab_on_feature(false).lists.apart.is_empty());
+}
+
+#[test]
+fn the_history_is_read_from_the_branchs_latest_at_an_older_version_too() {
+    let mut tab = tab_on_feature(true);
+    tab.status.revision.as_mut().unwrap().revision = "x".to_owned();
+    assert_eq!(tab.history_start(), "y");
+    // A new repository's branch has no revision yet.
+    tab.status.revision.as_mut().unwrap().local = "0".repeat(64);
+    assert_eq!(tab.history_start(), "");
+}
+
+#[test]
+fn going_to_a_version_names_the_branch_it_moves_to() {
+    let tab = tab_on_feature(true);
+    let going = |revision: &str| tab.going_to(tab.revision(revision).unwrap());
+    assert_eq!(going("x"), Some(Change::Sync("x".to_owned())));
+    // Where the branch starts is on it too.
+    assert_eq!(going("b"), Some(Change::Sync("b".to_owned())));
+    // feature holds a, but the library goes to it on main.
+    let main = Change::Switch {
+        branch: "main".to_owned(),
+        revision: "a".to_owned(),
+    };
+    assert_eq!(going("a"), Some(main));
+}
+
+#[test]
+fn a_switch_counts_before_the_branches_are_listed_again() {
+    let mut tab = tab_on_feature(true);
+    // The instance went from feature to main, and the list still marks feature as current.
+    let revision = tab.status.revision.as_mut().unwrap();
+    revision.branch = "main".to_owned();
+    revision.revision = "c".to_owned();
+    revision.local = "c".to_owned();
+    tab.relist();
+    assert_eq!(tab.lists.to_push, count(3));
+    let there = Change::Switch {
+        branch: "feature".to_owned(),
+        revision: "x".to_owned(),
+    };
+    let going = |revision: &str| tab.going_to(tab.revision(revision).unwrap());
+    assert_eq!(going("x"), Some(there));
+    assert_eq!(going("a"), Some(Change::Sync("a".to_owned())));
+
+    // Of a branch just created, where it left the others isn't known yet.
+    tab.status.revision.as_mut().unwrap().branch = "new".to_owned();
+    tab.relist();
+    assert_eq!(tab.lists.to_push, count(0));
+}
+
+#[test]
+fn a_commit_just_made_leaves_the_lists_as_they_were_until_it_is_read() {
+    let ctx = egui::Context::default();
+    let mut tab = tab_on_feature(true);
+    let latest = |tab: &Instance| -> Vec<String> {
+        let rows = tab.lists.latest.rows.iter();
+        rows.map(|&at| tab.history.revisions[at].revision.clone())
+            .collect()
+    };
+    assert_eq!(latest(&tab), ["y", "x", "b", "a"]);
+
+    let revision = tab.status.revision.as_mut().unwrap();
+    revision.revision = "z".to_owned();
+    revision.local = "z".to_owned();
+    tab.status_read(&ctx, true);
+    // It is read whoever made it: another program's commit asks for no reload.
+    assert!(!tab.reloads);
+    assert_eq!(tab.branches.progress, Progress::Running);
+    assert_eq!(latest(&tab), ["y", "x", "b", "a"]);
+    assert_eq!(tab.lists.to_push, count(2));
+
+    // The current branch is read, and others are still to be.
+    let mut read = tab_on_feature(true);
+    let part = &mut read.history;
+    part.add(vec![RevisionRow {
+        revision: "z".to_owned(),
+        parents: paths(&["y"]),
+        branch: "feature-id".to_owned(),
+        ..Default::default()
+    }]);
+    let held = part.revisions.drain(..).filter(|row| row.revision != "c");
+    tab.reading.part.list(held.collect());
+    tab.reading.left = 1;
+    tab.history_part_read(&ctx);
+    assert!(tab.reading.messages.is_some());
+    assert_eq!(latest(&tab), ["z", "y", "x", "b", "a"]);
+    assert_eq!(tab.lists.to_push, count(3));
+    assert!(tab.history.position("c").is_some());
+}
+
+#[test]
+fn a_push_and_a_commit_follow_the_branch_at_an_older_version() {
+    let mut tab = tab_on_feature(true);
+    assert!(tab.at_latest());
+    tab.status.revision.as_mut().unwrap().revision = "x".to_owned();
+    // The library would push up to x for a push without a name, and takes no commit on it.
+    assert_eq!(tab.push(), Change::Push("feature".to_owned()));
+    assert!(!tab.at_latest());
+}
+
+#[test]
+fn a_commit_clears_its_own_message_and_not_the_next_ones() {
+    let ctx = egui::Context::default();
+    let mut tab = tab_on_feature(true);
+    tab.commit_message = "Fix the door".to_owned();
+    for (committing, left) in [
+        ("Merge art into main", "Fix the door"),
+        ("Fix the door", ""),
+    ] {
+        tab.committing = Some(committing.to_owned());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(StatusMessage::Begin).unwrap();
+        tab.messages = Some(receiver);
+        tab.drain_messages(&ctx, &Library::default());
+        assert_eq!(tab.commit_message, left);
+    }
+}
+
+#[test]
+fn a_switch_waits_for_a_merge_and_for_staged_files() {
+    let mut tab = tab_on_feature(true);
+    assert_eq!(tab.switch_off(), None);
+    // Nothing is staged while every file is in conflict, and the library refuses all the same.
+    in_conflict(&mut tab, &["a.txt"]);
+    assert!(tab.switch_off().is_some());
+}
+
+#[test]
+fn escape_closes_a_dialog_before_the_filter_under_it() {
+    let mut app = window_with(3);
+    let tab = &mut app.tabs[0];
+    tab.tree_filter = Some("Level".to_owned());
+    tab.pending_confirm = Some(Change::AbortMerge);
+    let ctx = egui::Context::default();
+    lore_desktop::theme::apply(&ctx);
+    let frame = |app: &mut LoreDesktop, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 640.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.show(ui)).textures_delta.clear();
+    };
+    let escape = |pressed| egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for (dialog, filter) in [(false, true), (false, false)] {
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        frame(&mut app, vec![escape(true)]);
+        frame(&mut app, vec![escape(false)]);
+        assert_eq!(app.tabs[0].pending_confirm.is_some(), dialog);
+        assert_eq!(app.tabs[0].tree_filter.is_some(), filter);
+    }
+}
+
+#[test]
+fn files_changed_here_are_not_settled_as_they_are_on_disk() {
+    let dir = TempDir::new("desktop-as-they-are-");
+    let marked_up = "<<<<<<< ours\nred\n=======\nblue\n>>>>>>> theirs\n";
+    std::fs::write(dir.child("a.txt"), marked_up).unwrap();
+    let mut tab = tab_on_feature(true);
+    tab.tree.open(dir.path().to_str().unwrap());
+    in_conflict(&mut tab, &["a.txt"]);
+    tab.open_conflict("a.txt");
+    tab.conflict.as_mut().unwrap().take(0, Side::Current);
+    // Another program took the markers out meanwhile.
+    std::fs::write(dir.child("a.txt"), "blue\n").unwrap();
+    tab.settle_as_they_are(&egui::Context::default());
+    assert!(tab.status.warning.is_some());
+    assert!(!tab.status.is_running());
+}
+
+#[test]
+fn keeping_your_side_of_a_sync_takes_what_the_library_calls_theirs() {
+    let mut tab = tab_on_feature(true);
+    let files = || paths(&["a.txt"]);
+    let revision = tab.status.revision.as_mut().unwrap();
+    revision.pending_merge = Some("c".to_owned());
+    assert_eq!(tab.keep(true, files()), Change::KeepMine(files()));
+    assert_eq!(tab.keep(false, files()), Change::KeepTheirs(files()));
+
+    // A sync merges the instance's revision into the remote's.
+    let revision = tab.status.revision.as_mut().unwrap();
+    revision.pending_merge = Some("y".to_owned());
+    assert!(tab.syncing());
+    assert_eq!(tab.keep(true, files()), Change::KeepTheirs(files()));
+    assert_eq!(tab.keep(false, files()), Change::KeepMine(files()));
+}
+
+/// Gives `tab` a status whose files in conflict are at `files`.
+fn in_conflict(tab: &mut Instance, files: &[&str]) {
+    let revision = tab.status.revision.clone().unwrap();
+    tab.status.start();
+    tab.status.apply(StatusMessage::Begin);
+    tab.status.apply(StatusMessage::Revision(RevisionSummary {
+        pending_merge: (!files.is_empty()).then(|| "c".to_owned()),
+        ..revision
+    }));
+    for path in files {
+        tab.status.apply(StatusMessage::File(FileRow {
+            path: (*path).to_owned(),
+            from_path: None,
+            action: LoreFileAction::Keep,
+            size: 1,
+            section: Section::Unmerged,
+            folder: false,
+            resolved: false,
+        }));
+    }
+    tab.status.apply(StatusMessage::Complete(Ok(())));
+}
+
+#[test]
+fn what_is_settled_of_a_file_lasts_as_long_as_its_merge() {
+    let dir = TempDir::new("desktop-merge-");
+    let marked_up = "<<<<<<< ours\nred\n=======\nblue\n>>>>>>> theirs\n";
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(dir.child(name), marked_up).unwrap();
+    }
+    let mut tab = tab_on_feature(true);
+    tab.tree.open(dir.path().to_str().unwrap());
+    in_conflict(&mut tab, &["a.txt", "b.txt"]);
+    tab.follow_merge(true);
+    assert_eq!(tab.view, View::Conflicts);
+    tab.conflict.as_mut().unwrap().take(0, Side::Current);
+
+    // Another file opened meanwhile leaves the first one as it was.
+    tab.open_conflict("b.txt");
+    assert_eq!(tab.conflict.as_ref().unwrap().remaining(), 1);
+    tab.open_conflict("a.txt");
+    assert_eq!(tab.conflict.as_ref().unwrap().remaining(), 0);
+
+    // The merge is cancelled from another page, and the next one conflicts in the same file.
+    tab.view = View::Home;
+    in_conflict(&mut tab, &[]);
+    tab.follow_merge(false);
+    assert!(tab.conflict.is_none() && tab.set_aside.is_empty());
+    in_conflict(&mut tab, &["a.txt"]);
+    tab.follow_merge(true);
+    assert_eq!(tab.conflict.as_ref().unwrap().remaining(), 1);
+}
+
 #[test]
 fn every_view_draws_with_a_merge_in_conflict_and_commits_to_list() {
     let dir = TempDir::new("desktop-views-");
@@ -236,7 +570,7 @@ fn every_view_draws_with_a_merge_in_conflict_and_commits_to_list() {
             .into_iter()
             .flat_map(|section| tab.status.files(section)),
     );
-    tab.conflict = Some(ConflictEditor::open(dir.path(), "door.txt"));
+    tab.conflict = Some(ConflictEditor::open(dir.path(), "door.txt", false));
 
     // A merge of `art`, which left `main` at `base`.
     tab.history.start();
@@ -271,13 +605,13 @@ fn every_view_draws_with_a_merge_in_conflict_and_commits_to_list() {
     assert_eq!(tab.lists.latest.rows, [0, 1, 2]);
     // The commit merged in is the remote's to get too, but the branch's own line counts.
     assert_eq!(tab.lists.unpushed, HashSet::from(["merge".to_owned()]));
-    assert_eq!(tab.lists.to_sync, 0);
-    assert_eq!(tab.lists.apart.get("art"), Some(&(0, 1)));
+    assert_eq!(tab.lists.to_sync.to_string(), "0");
+    assert_eq!(tab.lists.apart.get("art"), Some(&(Vec::new(), count(1))));
 
     // Back at an older version, the branch's own commits are there to sync to.
     tab.status.revision.as_mut().unwrap().revision = "base".to_owned();
     tab.relist();
-    assert_eq!(tab.lists.to_sync, 1);
+    assert_eq!(tab.lists.to_sync, count(1));
 
     for view in [
         View::Home,

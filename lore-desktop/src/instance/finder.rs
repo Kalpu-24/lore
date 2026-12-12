@@ -88,9 +88,10 @@ impl Instance {
         };
         finder.at = 0;
         finder.search = None;
+        // Enter must not pick a file the text typed since doesn't name.
+        finder.files.clear();
         let text = finder.text.trim().to_owned();
         if text.is_empty() {
-            finder.files.clear();
             return;
         }
         let (sink, receiver) = repainting_channel(ctx);

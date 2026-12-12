@@ -165,7 +165,8 @@ impl Instance {
         self.browsed_history = (!added).then(|| self.read_file_history(ctx, path, LAST_CHANGES));
     }
 
-    fn is_added(&self, path: &str) -> bool {
+    /// The file at `path` is new, so no commit holds it.
+    pub(super) fn is_added(&self, path: &str) -> bool {
         let mark = self.tree.mark(path);
         mark.is_some_and(|mark| mark.action == LoreFileAction::Add)
     }

@@ -3,8 +3,13 @@
 use std::path::Path;
 
 use lore::remote::command::LoreCommand;
+use lore_base::test_util::TempDir;
+use lore_desktop::status::Section;
+use lore_desktop::status::StatusModel;
 use lore_desktop::worker::Change;
+use lore_desktop::worker::StatusRequest;
 use lore_desktop::worker::change_command;
+use lore_desktop::worker::spawn_status;
 use lore_desktop::worker::start_revision;
 use lore_desktop::worker::view_file;
 
@@ -43,15 +48,92 @@ fn sync_goes_to_the_revision_given_or_to_the_tip() {
     }
 }
 
-#[test]
-fn force_sync_resets_and_a_view_syncs_from_its_file() {
-    let Some(LoreCommand::RevisionSync(args)) = change_command("/work/game", Change::ForceSync)
-    else {
-        panic!("not a sync command");
+/// Makes `change` to the instance at `dir` and reads its status. Returns the status, and what went
+/// wrong with the change.
+fn make(dir: &TempDir, change: Change) -> (StatusModel, Option<String>) {
+    let request = StatusRequest {
+        instance_path: dir.path().to_str().unwrap().to_owned(),
+        scan: true,
+        change,
     };
-    assert_eq!(args.reset, 1);
-    assert!(args.view.is_empty());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let call = spawn_status(request, move |message| sender.send(message).unwrap());
+    call.unwrap().join().unwrap();
+    let mut status = StatusModel::default();
+    status.start();
+    for message in receiver {
+        status.apply(message);
+    }
+    let problem = status.problem().map(str::to_owned);
+    (status, problem)
+}
 
+/// A repository with only local data in `dir`, whose file `a.txt` was committed with each of
+/// `contents` in turn.
+fn committed(dir: &TempDir, contents: &[&str]) -> StatusModel {
+    let (_, problem) = make(dir, Change::CreateLocal("unit".to_owned()));
+    assert_eq!(problem, None);
+    let mut status = StatusModel::default();
+    for text in contents {
+        std::fs::write(dir.child("a.txt"), text).unwrap();
+        let mut problem;
+        (_, problem) = make(dir, Change::Stage(vec!["a.txt".to_owned()]));
+        assert_eq!(problem, None);
+        (status, problem) = make(dir, Change::Commit((*text).trim().to_owned()));
+        assert_eq!(problem, None);
+    }
+    status
+}
+
+#[test]
+fn a_forced_sync_discards_what_is_not_committed_and_keeps_the_rest() {
+    let dir = TempDir::new("desktop-force-sync-");
+    let before = committed(&dir, &["one\n", "two\n"]);
+    std::fs::write(dir.child("a.txt"), "staged\n").unwrap();
+    std::fs::write(dir.child("new.txt"), "new\n").unwrap();
+    make(&dir, Change::Stage(vec!["a.txt".to_owned()]));
+
+    let (status, problem) = make(&dir, Change::force_sync());
+    assert_eq!(problem, None);
+    let text = |name: &str| std::fs::read_to_string(dir.child(name)).unwrap();
+    assert_eq!(text("a.txt"), "two\n");
+    assert_eq!(text("new.txt"), "new\n");
+    assert!(status.files(Section::Staged).is_empty());
+    let revision = |status: &StatusModel| status.revision.clone().unwrap().revision;
+    assert_eq!(revision(&status), revision(&before));
+}
+
+#[test]
+fn an_undo_that_conflicts_says_so_and_changes_nothing() {
+    let dir = TempDir::new("desktop-undo-");
+    committed(&dir, &["one\n"]);
+    let undone = {
+        std::fs::write(dir.child("a.txt"), "two\n").unwrap();
+        make(&dir, Change::Stage(vec!["a.txt".to_owned()]));
+        make(&dir, Change::Commit("two".to_owned())).0
+    };
+    std::fs::write(dir.child("a.txt"), "three\n").unwrap();
+    make(&dir, Change::Stage(vec!["a.txt".to_owned()]));
+    let (before, _) = make(&dir, Change::Commit("three".to_owned()));
+
+    let undo = Change::Undo {
+        revision: undone.revision.unwrap().revision,
+        message: "Undo two".to_owned(),
+    };
+    let (status, problem) = make(&dir, undo);
+    assert!(problem.is_some());
+    assert_eq!(
+        std::fs::read_to_string(dir.child("a.txt")).unwrap(),
+        "three\n"
+    );
+    assert_eq!(status.changed(), 0);
+    let (before, after) = (before.revision.unwrap(), status.revision.unwrap());
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.pending_merge, None);
+}
+
+#[test]
+fn a_view_syncs_from_its_file() {
     let Some(LoreCommand::RevisionSync(args)) =
         change_command("/work/game", Change::SetView("/Engine/\n".to_owned()))
     else {
@@ -63,12 +145,19 @@ fn force_sync_resets_and_a_view_syncs_from_its_file() {
     assert_eq!(args.view.as_str(), file.to_string_lossy());
     assert_eq!(view_file("/work/game"), file);
     assert_ne!(view_file("/work/other"), file);
+}
 
-    let Some(LoreCommand::BranchPush(args)) = change_command("/work/game", Change::ForcePush)
-    else {
-        panic!("not a push command");
-    };
-    assert_eq!(args.fast_forward_merge, 0);
+#[test]
+fn a_push_names_its_branch() {
+    // Without a name the library pushes up to the instance's revision, and drops the later ones.
+    let main = || "main".to_owned();
+    for change in [Change::Push(main()), Change::ForcePush(main())] {
+        let Some(LoreCommand::BranchPush(args)) = change_command("/work/game", change) else {
+            panic!("not a push command");
+        };
+        assert_eq!(args.branch.as_str(), "main");
+        assert_eq!(args.fast_forward_merge, 0);
+    }
 }
 
 #[test]
@@ -94,10 +183,10 @@ fn resolving_conflicts_names_each_path_absolutely() {
         panic!("not a resolve command");
     };
     assert_eq!(args.paths.as_slice()[0].as_str(), expected("a.txt"));
-    let Some(LoreCommand::BranchMergeUnresolve(args)) =
-        change_command("/work/game", Change::Unresolve(vec!["a.txt".to_owned()]))
+    let Some(LoreCommand::BranchMergeRestart(args)) =
+        change_command("/work/game", Change::Restart(vec!["a.txt".to_owned()]))
     else {
-        panic!("not an unresolve command");
+        panic!("not a restart command");
     };
     assert_eq!(args.paths.as_slice()[0].as_str(), expected("a.txt"));
 
@@ -150,8 +239,7 @@ fn a_change_that_can_touch_a_merge_says_so_wherever_it_comes() {
     assert!(Change::Merge("art".to_owned()).merges());
     assert!(Change::AbortMerge.merges());
     assert!(Change::Sync(String::new()).merges());
-    let steps = vec![Change::Push(String::new()), Change::ForceSync];
-    assert!(Change::Several(steps).merges());
+    assert!(Change::force_sync().merges());
     assert!(!Change::Push(String::new()).merges());
     assert!(!Change::None.merges());
 }

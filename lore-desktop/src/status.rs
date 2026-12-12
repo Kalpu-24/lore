@@ -247,8 +247,10 @@ pub enum Progress {
 pub struct StatusModel {
     pub revision: Option<RevisionSummary>,
     sections: [Vec<FileRow>; 3],
-    /// What the running status read has reported so far, which replaces the two above once it has
-    /// finished.
+    /// The places among the staged files of those whose merge conflict was resolved.
+    pub settled: Vec<usize>,
+    /// What the running status read has reported so far, which replaces the revision and the
+    /// sections once it has finished.
     read: (Option<RevisionSummary>, [Vec<FileRow>; 3]),
     pub progress: Progress,
     /// The last progress the running call reported.
@@ -307,6 +309,10 @@ impl StatusModel {
                 for files in &mut self.sections {
                     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
                 }
+                let staged = self.sections[Section::Staged.index()].iter().enumerate();
+                // The library reports the folder of a file added by the merge as resolved too.
+                let settled = staged.filter(|(_, file)| file.resolved && !file.folder);
+                self.settled = settled.map(|(place, _)| place).collect();
                 self.progress = Progress::Done;
                 self.note = None;
             }

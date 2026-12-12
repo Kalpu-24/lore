@@ -21,8 +21,8 @@ type: feature
     view, by hand, or for every file at once.
   - The locks page lists who holds which file on which branch, and takes and releases locks.
   - A search finds files, branches and commits from any page. Sync and Push say how many commits
-    wait, force sync and force push ask first, and an editable view leaves paths out of the working
-    tree.
+    wait. Force sync discards local modifications but keeps commits not pushed yet, and it and
+    force push ask first. An editable view leaves paths out of the working tree.
 
   The client scans for changes when its window gains focus, and refreshes when someone pushes,
   branches or locks, or on focus where the remote sends no notifications. A repository with only

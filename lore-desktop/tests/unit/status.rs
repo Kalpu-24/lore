@@ -114,6 +114,32 @@ fn finished(files: &[(&str, Section)]) -> StatusModel {
 }
 
 #[test]
+fn settled_conflicts_are_counted_by_file() {
+    let mut model = StatusModel::default();
+    model.start();
+    model.apply(StatusMessage::Begin);
+    // The library marks the folder of a settled file as settled with it.
+    for (path, resolved, folder) in [
+        ("Dir/z.txt", true, false),
+        ("Dir", true, true),
+        ("a.txt", false, false),
+    ] {
+        let StatusMessage::File(row) = file(path, Section::Staged) else {
+            panic!("not a file");
+        };
+        model.apply(StatusMessage::File(FileRow {
+            resolved,
+            folder,
+            ..row
+        }));
+    }
+    model.apply(StatusMessage::Complete(Ok(())));
+    let staged = model.files(Section::Staged);
+    let settled = model.settled.iter().map(|&place| &staged[place].path);
+    assert_eq!(settled.collect::<Vec<_>>(), ["Dir/z.txt"]);
+}
+
+#[test]
 fn a_change_that_fails_keeps_the_last_status() {
     let mut model = finished(&[("a", Section::Unstaged)]);
 

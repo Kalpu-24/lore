@@ -189,7 +189,9 @@ pub fn filter_field(ui: &mut egui::Ui, filter: &mut Option<String>, hint: &str) 
         field.changed()
     });
     ui.add_space(4.0);
-    let off = ui.input(|input| input.key_pressed(egui::Key::Escape));
+    // Escape closes a dialog over the page rather than the filter under it.
+    let dialog = ui.memory(|memory| memory.top_modal_layer().is_some());
+    let off = !dialog && ui.input(|input| input.key_pressed(egui::Key::Escape));
     if off {
         *filter = None;
     }

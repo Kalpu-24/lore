@@ -6,6 +6,7 @@
 use eframe::egui;
 
 use super::Instance;
+use super::MERGING;
 use super::NO_REMOTE;
 use super::View;
 use super::branches::NewBranch;
@@ -16,6 +17,7 @@ use super::parts::REVEAL;
 use super::parts::heading;
 use super::parts::notice;
 use super::parts::page;
+use crate::history::Count;
 use crate::home::remote_state;
 use crate::icon::Icon;
 use crate::library::Library;
@@ -220,9 +222,10 @@ impl Instance {
         let button = button.on_hover_text(self.path());
         let mut leave = false;
         egui::Popup::menu(&button).show(|ui| {
-            if ui.button((Icon::Home.atom(), "All repositories")).clicked() {
-                leave = true;
-            }
+            // A change left running would report to no one, and another could start beside it.
+            let all = egui::Button::new((Icon::Home.atom(), "All repositories"));
+            let all = ui.add_enabled(self.idle(), all);
+            leave = all.on_disabled_hover_text("Working…").clicked();
             let another = ui.button((Icon::Plus.atom(), "Open another in a new tab"));
             self.wants_tab |= another.clicked();
             ui.separator();
@@ -330,17 +333,17 @@ impl Instance {
             ui.spacing_mut().interact_size.y = 32.0;
             let menu = theme::icon_button(ui, Icon::More, "More");
             egui::Popup::menu(&menu).show(|ui| self.more_menu(ui));
-            let counted = |label: &str, count: usize| match count {
+            let counted = |label: &str, count: Count| match count.read {
                 0 => label.to_owned(),
-                count => format!("{label} {count}"),
+                _ => format!("{label} {count}"),
             };
             ui.add_enabled_ui(idle && !local_only, |ui| {
-                let label = counted("Push", self.lists.unpushed.len());
+                let label = counted("Push", self.lists.to_push);
                 let push = theme::action_or_icon(ui, Icon::Up, &label, compact)
                     .on_hover_text("Send your commits to the remote")
                     .on_disabled_hover_text(if local_only { NO_REMOTE } else { "Working…" });
                 if push.clicked() {
-                    change = Some(Change::Push(String::new()));
+                    change = Some(self.push());
                 }
             });
             ui.add_enabled_ui(idle, |ui| {
@@ -384,12 +387,14 @@ impl Instance {
             self.run(ui.ctx(), true, Change::None);
         }
         ui.separator();
+        let merging = self.merging().is_some();
         if ui
-            .add_enabled(idle, egui::Button::new("Force sync…"))
-            .on_hover_text("Sync, discarding local modifications in the way")
+            .add_enabled(idle && !merging, egui::Button::new("Force sync…"))
+            .on_hover_text("Sync, discarding the changes you have not committed")
+            .on_disabled_hover_text(if merging { MERGING } else { "Working…" })
             .clicked()
         {
-            self.pending_confirm = Some(Change::ForceSync);
+            self.pending_confirm = Some(Change::force_sync());
         }
         let push = egui::Button::new("Force push…");
         if ui
@@ -398,12 +403,11 @@ impl Instance {
             .on_disabled_hover_text(if idle { NO_REMOTE } else { "Working…" })
             .clicked()
         {
-            self.pending_confirm = Some(Change::ForcePush);
+            self.pending_confirm = Some(Change::ForcePush(self.current_branch().to_owned()));
         }
     }
 
-    /// The current branch, over a list of the others to switch to, which waits while files are
-    /// staged: a switch would carry them to the other branch.
+    /// The current branch, over a list of the others to switch to.
     fn branch_menu(&mut self, ui: &mut egui::Ui) {
         let current = self.current_branch().to_owned();
         if current.is_empty() {
@@ -412,16 +416,16 @@ impl Instance {
         let name = theme::semibold(&current, 20.0).color(theme::TEXT);
         let button = theme::quiet(ui, (Icon::Branch.atom(), name, Icon::ChevronDown.atom()))
             .on_hover_text("Switch branch");
-        let (idle, staged) = (self.idle(), self.staged());
+        let (idle, off) = (self.idle(), self.switch_off());
         let mut picked = None;
         egui::Popup::menu(&button).width(240.0).show(|ui| {
-            if staged {
-                ui.weak("Commit or untick your files to switch");
+            if let Some(why) = off {
+                ui.weak(why);
             }
             egui::ScrollArea::vertical()
                 .max_height(360.0)
                 .show(ui, |ui| {
-                    ui.add_enabled_ui(idle && !staged, |ui| {
+                    ui.add_enabled_ui(idle && off.is_none(), |ui| {
                         for name in self.branches.names() {
                             let branch = ui.selectable_label(name == current, name);
                             if branch.clicked() && name != current {
@@ -443,6 +447,9 @@ impl Instance {
 
     /// The branch being merged, or its revision where the branch isn't known.
     pub(super) fn merged_branch(&self) -> String {
+        if self.syncing() {
+            return format!("{} on the remote", self.current_branch());
+        }
         let incoming = self.merging().unwrap_or_default();
         self.revision(incoming)
             .and_then(|row| self.branches.name_of(&row.branch))
@@ -463,8 +470,7 @@ impl Instance {
     fn merge_strip(&mut self, ui: &mut egui::Ui) {
         let compact = ui.available_width() < 680.0;
         let left = self.status.files(Section::Unmerged).len();
-        let staged = self.status.files(Section::Staged);
-        let settled = staged.iter().filter(|file| file.resolved).count();
+        let settled = self.status.settled.len();
         let message = format!(
             "Merge {} into {}",
             self.merged_branch(),
@@ -480,10 +486,7 @@ impl Instance {
                 .on_hover_text("Commit the merge")
                 .on_disabled_hover_text("Settle every file first");
             if finish.clicked() {
-                let written = self.commit_message.trim();
-                let written = (!written.is_empty()).then(|| written.to_owned());
-                let commit = Change::Commit(written.unwrap_or_else(|| message.clone()));
-                self.run(ui.ctx(), false, commit);
+                self.run(ui.ctx(), false, Change::Commit(message.clone()));
             }
             ui.add_enabled_ui(idle, |ui| {
                 let cancel = theme::action_or_icon(ui, Icon::Close, "Cancel merge", compact);

@@ -146,8 +146,9 @@ million-row lists, and one native binary. In build order, foundations first:
       read also reads the instance's `remote_url`; empty means local only, which turns off Push,
       Force push, Sign in and Merge (the library merges only with a remote). Sync stays on
       there, as it is how the tree returns to the tip after syncing to an older revision. Force
-      sync resets local modifications and force push sets the remote's tip, both with the
-      library's `force`. Edit view shows `.lore/view` and applies the rules with
+      sync unstages and resets every file, then syncs: the library's `force` also drops the commits
+      not pushed yet, and its `reset` does nothing where the branch diverged. Force push sets the
+      remote's tip with `force`. Edit view shows `.lore/view` and applies the rules with
       `sync --view`, through a temporary file. The banner shows when the remote refuses and no
       user is signed in. Checked by hand against a local `loreserver`: a force push over a
       diverged branch, a view that drops a folder and its clearing, a force sync over an edit,
@@ -191,15 +192,26 @@ million-row lists, and one native binary. In build order, foundations first:
         who made it and its size. A file selected shows its preview, lock and last commits.
       - History (`history.rs`): the commits of every branch in one graph, newest first. The client
         reads up to 500 commits of the current branch, and up to 200 of each of 40 others. A commit
-        shows its files, Go to this version, New branch from here and Undo this commit.
+        shows its files, Go to this version, New branch from here and Undo this commit. A count
+        that reaches the oldest commit read shows as `500+`.
       - Branches (`branches.rs`): how many commits each branch and the default one hold apart, and
-        for the one selected, its actions and the commits the default branch lacks.
+        for the one selected, its actions and the commits the default branch lacks. A branch that
+        left the default one before the oldest commit read, or holds a merge of a branch that isn't
+        listed, is not compared.
       - Conflicts (`conflicts.rs`): the files to settle and those settled, and one conflict at a
-        time with both sides over the result.
+        time with both sides over the result. A Sync of a diverged branch makes the library merge
+        the local revision into the remote's, so the client swaps its `mine` and `theirs` there for
+        Keep yours to keep the local side. Return to conflict merges the file again, and is off in
+        such a merge, where the library would mark the sides the other way round. The copies the
+        merge leaves beside a file tell what happened to it: `~mine` only where it was merged as
+        text, and no `~theirs` where the other branch deleted it, or moved it there, which the
+        status reports as added.
       - Locks (`locks.rs`): the locks of every branch, yours apart from the others'.
       - Search (`finder.rs`): files, branches and commits by name, from any page.
 
-      Starting a merge that conflicts, or cancelling one, makes the library forget which files were
+      The library adds a commit only to a branch's latest revision, so Commit, Merge and Undo are
+      off while the files are at an older version, with a hint to sync first. Starting a merge that
+      conflicts, or cancelling one, makes the library forget which files were
       marked as changed before it, though the files stay as they were on disk, so the client scans
       after either. Windows gives no cheap way to tell a file that is not downloaded, so Files
       doesn't mark them. Checked by hand against a local `loreserver`, at the default and the

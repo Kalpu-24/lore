@@ -51,6 +51,15 @@ impl Instance {
                     .to_owned(),
                 "Cancel merge",
             ),
+            // Only a forced sync to the branch's latest asks first.
+            Change::Sync(revision) if revision.is_empty() => (
+                "Force sync?",
+                "Every change you have not committed is discarded, which cannot be undone, and the \
+                 branch's latest commits come in as Sync brings them. Your commits and new files \
+                 stay."
+                    .to_owned(),
+                "Force sync",
+            ),
             Change::Sync(revision) => (
                 "Go to this version?",
                 format!(
@@ -77,19 +86,27 @@ impl Instance {
                 ),
                 "Undo commit",
             ),
-            Change::Archive(branch) => (
-                "Archive this branch?",
-                format!("{branch} leaves the list of branches, for everyone."),
-                "Archive",
-            ),
-            Change::ForceSync => (
-                "Force sync?",
-                "Your files change to the branch's latest commit, and local modifications in the \
-                 way are discarded. This cannot be undone."
-                    .to_owned(),
-                "Force sync",
-            ),
-            Change::ForcePush => (
+            Change::Archive(branch) => {
+                let default = self.branches.default_row();
+                let default = default.map_or("the default branch", |row| row.name.as_str());
+                let lost = match self.lists.apart.get(branch) {
+                    Some((own, _)) if own.is_empty() => String::new(),
+                    Some((own, _)) => format!(
+                        " {} of it not in {default}.",
+                        match own.len() {
+                            1 => "1 commit is".to_owned(),
+                            count => format!("{count} commits are"),
+                        }
+                    ),
+                    None => format!(" It may hold commits that are not in {default}."),
+                };
+                (
+                    "Archive this branch?",
+                    format!("{branch} leaves the list of branches, for everyone.{lost}"),
+                    "Archive",
+                )
+            }
+            Change::ForcePush(branch) => (
                 "Force push?",
                 format!(
                     "{branch} on the remote is set to your latest commit, which drops the commits \
@@ -97,15 +114,27 @@ impl Instance {
                 ),
                 "Force push",
             ),
-            Change::Resolve(paths) => (
-                "Settle as they are?",
+            Change::KeepMine(paths) | Change::KeepTheirs(paths) => {
+                let yours = *change == self.keep(true, paths.clone());
+                let whose = if yours { "Your" } else { "Their" };
+                (
+                    if yours { "Keep yours?" } else { "Keep theirs?" },
+                    format!(
+                        "{whose} version is kept, whole, for the {} left to settle. What you settled \
+                         there so far is discarded.",
+                        words::count(paths.len(), "file")
+                    ),
+                    if yours { "Keep yours" } else { "Keep theirs" },
+                )
+            }
+            Change::Restart(paths) => (
+                "Return to conflict?",
                 format!(
-                    "{} of {} still hold conflict markers, which would be committed:\n{}",
-                    self.still_marked.len(),
-                    words::count(paths.len(), "file"),
-                    self.still_marked.join("\n")
+                    "{} is merged again, with its conflicts to settle. What you settled in it is \
+                     discarded.",
+                    paths.join(", ")
                 ),
-                "Settle files",
+                "Return to conflict",
             ),
             Change::Merge(source) => (
                 "Merge?",

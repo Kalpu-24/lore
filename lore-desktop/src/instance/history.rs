@@ -9,7 +9,9 @@ use std::collections::HashSet;
 
 use eframe::egui;
 
+use super::BEHIND;
 use super::Instance;
+use super::MERGING;
 use super::View;
 use super::branches::NewBranch;
 use super::parts::COMMIT_ROW;
@@ -33,6 +35,7 @@ use super::parts::listing_page;
 use super::parts::passes;
 use super::parts::title;
 use super::parts::two_lines;
+use crate::history::Count;
 use crate::history::HistoryModel;
 use crate::history::Line;
 use crate::history::Listing;
@@ -69,13 +72,16 @@ pub struct Lists {
     pub held: Vec<bool>,
     /// The places in the branch list of the branches whose latest each revision is.
     pub tips: HashMap<String, Vec<usize>>,
-    /// The current branch's revisions that the remote doesn't hold.
+    /// The current branch's revisions that the remote doesn't hold, and how many there are.
     pub unpushed: HashSet<String>,
+    pub to_push: Count,
     /// How many revisions of the current branch the working tree doesn't have.
-    pub to_sync: usize,
-    /// For each branch read, by name, how many revisions it has that the default branch doesn't,
-    /// and the other way round.
-    pub apart: HashMap<String, (usize, usize)>,
+    pub to_sync: Count,
+    /// For each branch read back to the default one, by name, the revisions of its own line that
+    /// the default branch doesn't hold, and how many of the default branch's it doesn't.
+    pub apart: HashMap<String, (Vec<String>, Count)>,
+    /// The selected branch's revisions in `apart`.
+    pub selected: Listing,
 }
 
 impl Lists {
@@ -93,23 +99,40 @@ impl Instance {
         let branches = &self.branches.rows;
         let lists = &mut self.lists;
         lists.unpushed.clear();
-        lists.to_sync = 0;
+        lists.to_push = Count::default();
+        lists.to_sync = Count::default();
         lists.held.clear();
         if let Some(revision) = &self.status.revision {
             let pushed = revision.pushed.as_deref();
-            lists.held = history.held_by(&revision.local);
-            // A branch the remote was not asked about may or may not be there.
-            if !self.status.local_only()
-                && (pushed.is_some() || revision.remote == RemoteState::NoBranch)
-            {
-                lists.unpushed = history
-                    .beyond(&revision.local, pushed)
-                    .into_iter()
-                    .collect();
+            lists.held = history.held_by(&revision.local).unwrap_or_default();
+            let remote = match pushed {
+                _ if self.status.local_only() => None,
+                Some(pushed) => history.held_by(pushed),
+                // Of a branch the remote doesn't have, it may hold what was there before it.
+                None if revision.remote == RemoteState::NoBranch => {
+                    self.branches.named(&revision.branch).and_then(|branch| {
+                        if branch.default {
+                            Some(vec![false; history.revisions.len()])
+                        } else {
+                            history.held_by(&branch.point)
+                        }
+                    })
+                }
+                // A branch the remote was not asked about may or may not be there.
+                None => None,
+            };
+            let unpushed = remote.and_then(|held| history.beyond(&revision.local, &held));
+            if let Some(unpushed) = unpushed {
+                lists.to_push = unpushed.count();
+                lists.unpushed = unpushed.revisions.into_iter().collect();
             }
             // The working tree can be behind the instance's own copy of the branch too.
-            let behind = |latest| history.beyond(latest, Some(&revision.revision)).len();
-            lists.to_sync = behind(&revision.local).max(pushed.map_or(0, behind));
+            if let Some(here) = history.held_by(&revision.revision) {
+                let behind = |latest| Some(history.beyond(latest, &here)?.count());
+                let counts = [behind(&revision.local), pushed.and_then(behind)];
+                let counts = counts.into_iter().flatten();
+                lists.to_sync = counts.max_by_key(|count| count.read).unwrap_or_default();
+            }
         }
         let held = &lists.held;
         lists.latest = Listing::new(history, LATEST, |index| held.get(index) == Some(&true));
@@ -119,21 +142,36 @@ impl Instance {
             tips.push(place);
         }
         lists.apart.clear();
-        let default = branches.iter().find(|branch| branch.default);
-        if let Some(default) = default.filter(|row| history.position(row.latest()).is_some()) {
-            let base = history.held_by(default.latest());
+        if let Some(default) = self.branches.default_row()
+            && let Some(base) = history.held_by(default.latest())
+        {
             for branch in branches.iter().filter(|branch| !branch.default) {
-                if history.position(branch.latest()).is_none() {
-                    continue;
+                // Where the branch was not read back to the default one, that one may hold its
+                // commits by a merge older than those read.
+                if let Some(ahead) = history.beyond(branch.latest(), &base)
+                    && !ahead.more
+                    && let Some(held) = history.held_by(branch.latest())
+                    && let Some(behind) = history.beyond(default.latest(), &held)
+                {
+                    let apart = (ahead.revisions, behind.count());
+                    lists.apart.insert(branch.name.clone(), apart);
                 }
-                let held = history.held_by(branch.latest());
-                let only =
-                    |a: &[bool], b: &[bool]| a.iter().zip(b).filter(|(a, b)| **a && !**b).count();
-                let apart = (only(&held, &base), only(&base, &held));
-                lists.apart.insert(branch.name.clone(), apart);
             }
         }
+        self.list_selected_branch();
         self.filter_history();
+    }
+
+    /// Lists the selected branch's commits that the default one doesn't hold.
+    pub(super) fn list_selected_branch(&mut self) {
+        let name = self.branches.selected.as_ref();
+        let own = name.and_then(|name| self.lists.apart.get(name));
+        let own: HashSet<usize> = own
+            .into_iter()
+            .flat_map(|(revisions, _)| revisions)
+            .filter_map(|revision| self.history.position(revision))
+            .collect();
+        self.lists.selected = Listing::new(&self.history, usize::MAX, |index| own.contains(&index));
     }
 
     /// Lists the commits the History page's filters let through.
@@ -143,10 +181,11 @@ impl Instance {
         let branch = lists.branch.as_deref();
         let held = branch
             .and_then(|name| self.branches.named(name))
-            .map(|branch| history.held_by(branch.latest()));
+            .map(|branch| history.held_by(branch.latest()).unwrap_or_default());
         let listing = Listing::new(history, usize::MAX, |index| {
             let row = &history.revisions[index];
-            held.as_ref().is_none_or(|held| held[index])
+            held.as_ref()
+                .is_none_or(|held| held.get(index) == Some(&true))
                 && lists.person.as_ref().is_none_or(|id| *id == row.created_by)
                 && (passes(&lists.search, &row.message)
                     || passes(&lists.search, short(&row.revision))
@@ -156,6 +195,7 @@ impl Instance {
     }
 
     /// The revision of this hash, from the history or from that of a file shown.
+    #[lore_macro::test_pub]
     pub(super) fn revision(&self, revision: &str) -> Option<&RevisionRow> {
         let files = [&self.file_history, &self.browsed_history];
         let files = files.into_iter().flatten().map(|file| &file.model);
@@ -362,6 +402,8 @@ impl Instance {
         graph: Option<(&Listing, usize)>,
     ) -> bool {
         const WHEN: f32 = 100.0;
+        /// What a branch's name takes beside its text: its icon, and the space around both.
+        const TAG: f32 = 40.0;
         let who = if ui.available_width() < 520.0 {
             0.0
         } else {
@@ -398,12 +440,28 @@ impl Instance {
                         self.graph_cell(ui, listing, at, LANE);
                         ui.add_space(8.0);
                     }
-                    theme::line(ui, title, theme::TEXT);
-                    for &place in self.lists.tips.get(&row.revision).into_iter().flatten() {
-                        // After a list of branches was read, and before its history.
-                        let Some(branch) = self.branches.rows.get(place) else {
-                            continue;
-                        };
+                    let tips = self.lists.tips.get(&row.revision).into_iter().flatten();
+                    let tips = tips.filter_map(|&place| self.branches.rows.get(place));
+                    // A list of branches read since holds others at those places.
+                    let tips = tips.filter(|branch| branch.latest() == row.revision);
+                    let tips: Vec<_> = tips.collect();
+                    // The title leaves room for the branches' names, up to half the row.
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let names = tips.iter().map(|branch| {
+                        let name = branch.name.clone();
+                        let name = ui.painter().layout_no_wrap(name, font.clone(), theme::TEXT);
+                        name.size().x + TAG
+                    });
+                    let space = ui.available_width();
+                    let room = space - names.sum::<f32>().min(space / 2.0);
+                    ui.scope(|ui| {
+                        ui.set_max_width(room);
+                        theme::line(ui, title, theme::TEXT);
+                    });
+                    for branch in tips {
+                        if ui.available_width() < TAG + 16.0 {
+                            break;
+                        }
                         let colour = self.branch_colour(&branch.id);
                         ui.add_space(4.0);
                         Icon::Branch.show(ui, 14.0, colour);
@@ -575,7 +633,7 @@ impl Instance {
         let title = self.title_of(&selected).unwrap_or_default();
         let Some(row) = self.revision(&selected).cloned() else {
             // A history read again without it leaves nothing to show of it.
-            if self.history.progress == Progress::Done {
+            if self.history.progress != Progress::Running {
                 self.history.selected = None;
             }
             return;
@@ -631,6 +689,21 @@ impl Instance {
         }
     }
 
+    /// The change that brings the files to how they were at the commit `row`: on the current
+    /// branch where it was committed there or the branch starts at it, and otherwise on its own,
+    /// which the library moves to whatever the branch asked from. `None` where that branch isn't
+    /// listed.
+    #[lore_macro::test_pub]
+    pub(super) fn going_to(&self, row: &RevisionRow) -> Option<Change> {
+        let revision = row.revision.clone();
+        let current = self.branch();
+        if current.is_some_and(|branch| branch.id == row.branch || branch.point == revision) {
+            return Some(Change::Sync(revision));
+        }
+        let branch = self.branches.name_of(&row.branch)?;
+        Some(Change::Switch { branch, revision })
+    }
+
     /// What can be done with the commit `row`, called `title`.
     fn commit_actions(&mut self, ui: &mut egui::Ui, row: &RevisionRow, title: &str) {
         let idle = self.idle();
@@ -641,14 +714,13 @@ impl Instance {
             .revision
             .as_ref()
             .is_some_and(|current| current.revision == row.revision);
-        let branch = self.branches.name_of(&row.branch);
-        let go = if held {
-            Some(Change::Sync(row.revision.clone()))
+        let go = self.going_to(row);
+        let off = if !self.at_latest() {
+            Some(BEHIND)
+        } else if self.merging().is_some() {
+            Some(MERGING)
         } else {
-            branch.map(|branch| Change::Switch {
-                branch,
-                revision: row.revision.clone(),
-            })
+            None
         };
         ui.spacing_mut().interact_size.y = 32.0;
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -676,15 +748,15 @@ impl Instance {
             }
         });
         let simple = row.parents.len() == 1;
-        ui.add_enabled_ui(idle && held && simple, |ui| {
+        ui.add_enabled_ui(idle && held && simple && off.is_none(), |ui| {
             let button = theme::action(ui, Icon::Undo, "Undo this commit")
                 .on_hover_text("Make a commit that takes back what this one changed")
                 .on_disabled_hover_text(if !simple {
                     "A merge and the first commit can't be undone"
-                } else if held {
-                    "Working…"
-                } else {
+                } else if !held {
                     "The commit is on another branch"
+                } else {
+                    off.unwrap_or("Working…")
                 });
             if button.clicked() {
                 self.pending_confirm = Some(Change::Undo {

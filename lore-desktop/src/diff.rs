@@ -129,6 +129,8 @@ pub struct DiffModel {
     /// The revisions the diff is between: empty for the current one and for the working tree.
     pub source: String,
     pub target: String,
+    /// How many lines are shown around each change.
+    pub context: u32,
     pub rows: Vec<DiffRow>,
     /// How many lines the new file adds and the old one loses.
     pub added: usize,

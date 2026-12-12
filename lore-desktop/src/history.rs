@@ -7,7 +7,6 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use lore::interface::LoreEvent;
 use lore::interface::LoreFileAction;
@@ -142,6 +141,41 @@ pub struct HistoryModel {
     pub selected: Option<String>,
     pub changes: Vec<ChangeRow>,
     pub changes_progress: Progress,
+    /// The index of each revision listed, by its hash.
+    places: HashMap<String, usize>,
+    /// The indexes of each revision's parents that are listed, once the list is complete.
+    parents: Vec<Vec<usize>>,
+}
+
+/// What a walk down a branch's line found beyond the revisions another holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beyond {
+    pub revisions: Vec<String>,
+    /// The walk ended where the history read ends, so there may be more.
+    pub more: bool,
+}
+
+/// How many revisions there are, as far as the history read tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Count {
+    pub read: usize,
+    /// There may be more than were read.
+    pub more: bool,
+}
+
+impl std::fmt::Display for Count {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.read, if self.more { "+" } else { "" })
+    }
+}
+
+impl Beyond {
+    pub fn count(&self) -> Count {
+        Count {
+            read: self.revisions.len(),
+            more: self.more,
+        }
+    }
 }
 
 impl HistoryModel {
@@ -157,13 +191,19 @@ impl HistoryModel {
     pub fn apply(&mut self, message: HistoryMessage) {
         let last = self.revisions.last_mut();
         match (message, last) {
-            (HistoryMessage::Revision(row), _) => self.revisions.push(row),
+            (HistoryMessage::Revision(row), _) => {
+                self.places
+                    .insert(row.revision.clone(), self.revisions.len());
+                self.revisions.push(row);
+            }
             (HistoryMessage::Message(text), Some(row)) => row.message = text,
             (HistoryMessage::Timestamp(time), Some(row)) => row.timestamp = Some(time),
             (HistoryMessage::CreatedBy(user), Some(row)) => row.created_by = user,
             (HistoryMessage::Branch(id), Some(row)) => row.branch = id,
-            (HistoryMessage::Complete(Ok(())), _) => self.progress = Progress::Done,
-            (HistoryMessage::Complete(Err(error)), _) => self.progress = Progress::Failed(error),
+            (HistoryMessage::Complete(outcome), _) => {
+                self.index();
+                self.progress = outcome.map_or_else(Progress::Failed, |()| Progress::Done);
+            }
             // Metadata before any revision, and changes, belong to no row of the list.
             _ => {}
         }
@@ -193,18 +233,21 @@ impl HistoryModel {
 
     /// The index of the revision of this hash, if it is listed.
     pub fn position(&self, revision: &str) -> Option<usize> {
-        self.revisions
-            .iter()
-            .position(|row| row.revision == revision)
+        self.places.get(revision).copied()
+    }
+
+    /// Lists `revisions`, which are in order, in place of those listed before.
+    pub fn list(&mut self, revisions: Vec<RevisionRow>) {
+        self.revisions = revisions;
+        self.index();
     }
 
     /// The parents of merges that are not listed themselves, newest merge first. A branch's
     /// history follows its own line, so these lead to the branches merged in.
     pub fn merged_parents(&self) -> Vec<String> {
-        let listed = self.indexes();
         let mut parents: Vec<String> = Vec::new();
         for parent in self.revisions.iter().flat_map(|r| r.parents.iter().skip(1)) {
-            if !listed.contains_key(parent.as_str()) && !parents.contains(parent) {
+            if self.position(parent).is_none() && !parents.contains(parent) {
                 parents.push(parent.clone());
             }
         }
@@ -214,13 +257,16 @@ impl HistoryModel {
     /// Adds `rows`, leaving out those listed already, and puts them all in order: newest first,
     /// with every revision before its parents whatever their clocks say.
     pub fn add(&mut self, rows: Vec<RevisionRow>) {
-        let mut listed: HashSet<String> =
-            self.revisions.iter().map(|r| r.revision.clone()).collect();
-        let new = rows.into_iter();
-        self.revisions
-            .extend(new.filter(|row| listed.insert(row.revision.clone())));
+        for row in rows {
+            if self.position(&row.revision).is_none() {
+                self.places
+                    .insert(row.revision.clone(), self.revisions.len());
+                self.revisions.push(row);
+            }
+        }
+        self.index();
         let order = {
-            let parents = self.parent_indexes();
+            let parents = &self.parents;
             let mut children = vec![0_usize; self.revisions.len()];
             for &parent in parents.iter().flatten() {
                 children[parent] += 1;
@@ -242,69 +288,69 @@ impl HistoryModel {
             }
             order
         };
-        self.revisions = order
+        let ordered = order
             .into_iter()
             .map(|index| std::mem::take(&mut self.revisions[index]))
             .collect();
+        self.list(ordered);
     }
 
-    fn indexes(&self) -> HashMap<&str, usize> {
+    /// Works out where each revision and its parents are in the list.
+    fn index(&mut self) {
         let rows = self.revisions.iter().enumerate();
-        rows.map(|(index, row)| (row.revision.as_str(), index))
-            .collect()
-    }
-
-    /// The indexes of each revision's parents that are listed.
-    fn parent_indexes(&self) -> Vec<Vec<usize>> {
-        let indexes = self.indexes();
-        let listed = |parent: &String| indexes.get(parent.as_str()).copied();
-        self.revisions
+        self.places = rows
+            .map(|(index, row)| (row.revision.clone(), index))
+            .collect();
+        let listed = |parent: &String| self.places.get(parent).copied();
+        self.parents = self
+            .revisions
             .iter()
             .map(|row| row.parents.iter().filter_map(listed).collect())
-            .collect()
+            .collect();
     }
 
-    /// Which of the revisions listed `tip` holds: itself, and all that led to it.
-    pub fn held_by(&self, tip: &str) -> Vec<bool> {
-        let parents = self.parent_indexes();
+    /// Which of the revisions listed `tip` holds: itself, and all that led to it. `None` where
+    /// `tip` is not listed.
+    pub fn held_by(&self, tip: &str) -> Option<Vec<bool>> {
         let mut held = vec![false; self.revisions.len()];
-        let mut waiting: Vec<usize> = self.position(tip).into_iter().collect();
+        let mut waiting = vec![self.position(tip)?];
         while let Some(index) = waiting.pop() {
             if !std::mem::replace(&mut held[index], true) {
-                waiting.extend(&parents[index]);
+                waiting.extend(&self.parents[index]);
             }
         }
-        held
+        Some(held)
     }
 
-    /// The revisions on the line of first parents down from `tip` that `base` does not hold, or
-    /// that are on the branch of `tip` where there is no base. Empty where `base` is not listed.
-    pub fn beyond(&self, tip: &str, base: Option<&str>) -> Vec<String> {
-        let held = match base {
-            Some(base) if self.position(base).is_none() => return Vec::new(),
-            Some(base) => self.held_by(base),
-            None => Vec::new(),
-        };
-        let indexes = self.indexes();
-        let mut found = Vec::new();
-        let mut next = indexes.get(tip).copied();
-        let branch = next.map(|index| self.revisions[index].branch.as_str());
-        while let Some(index) = next {
-            let row = &self.revisions[index];
-            let reached = match base {
-                Some(_) => held[index],
-                None => Some(row.branch.as_str()) != branch,
-            };
-            if reached {
-                break;
+    /// The revisions of a branch down from its revision `tip` to those that are `held`, as
+    /// [`HistoryModel::held_by`] tells it. They are on the line of first parents, and on the other
+    /// side of a merge where that is the same branch's: a sync of a diverged branch puts the
+    /// instance's own revisions there. `None` where `tip` is not listed.
+    pub fn beyond(&self, tip: &str, held: &[bool]) -> Option<Beyond> {
+        let tip = self.position(tip)?;
+        let branch = &self.revisions[tip].branch;
+        let mut seen = held.to_vec();
+        let mut revisions = Vec::new();
+        let mut more = false;
+        let mut waiting = vec![tip];
+        while let Some(index) = waiting.pop() {
+            if std::mem::replace(&mut seen[index], true) {
+                continue;
             }
-            found.push(row.revision.clone());
-            next = row
-                .parents
-                .first()
-                .and_then(|parent| indexes.get(parent.as_str()).copied());
+            let row = &self.revisions[index];
+            revisions.push(row.revision.clone());
+            for (side, parent) in row.parents.iter().enumerate() {
+                match self.position(parent) {
+                    Some(parent) if side == 0 || self.revisions[parent].branch == *branch => {
+                        waiting.push(parent);
+                    }
+                    // Not read, so whose it is isn't known either.
+                    None => more = true,
+                    Some(_) => {}
+                }
+            }
         }
-        found
+        Some(Beyond { revisions, more })
     }
 
     /// The message shown for a merge committed without one, worded as the CLI words it:
@@ -333,6 +379,11 @@ impl HistoryModel {
         let target = target.unwrap_or_else(|| short(parent).to_owned());
         Some(format!("Merge {source} into {target}"))
     }
+}
+
+/// Whether `revision` is the hash that stands for no revision, or is empty.
+pub fn is_none(revision: &str) -> bool {
+    revision.bytes().all(|byte| byte == b'0')
 }
 
 /// The start of a revision hash, enough to tell revisions apart in a line of text.

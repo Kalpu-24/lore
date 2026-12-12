@@ -28,6 +28,7 @@ use self::finder::Finder;
 use self::history::Lists;
 use crate::branches::BranchMessage;
 use crate::branches::BranchModel;
+use crate::branches::BranchRow;
 use crate::branches::MergeCheck;
 use crate::branches::MergeCheckMessage;
 use crate::conflict::ConflictEditor;
@@ -40,6 +41,7 @@ use crate::files::read_preview;
 use crate::history::HistoryMessage;
 use crate::history::HistoryModel;
 use crate::history::RevisionRow;
+use crate::history::is_none;
 use crate::home::HomeAction;
 use crate::home::HomeState;
 use crate::library::Library;
@@ -85,6 +87,16 @@ const LAST_CHANGES: u32 = 5;
 /// Why what needs a remote is off for a repository with only local data.
 const NO_REMOTE: &str = "This repository has only local data: there is no remote";
 
+/// Why what makes a commit is off while the instance is at an older version of its branch.
+const BEHIND: &str = "Your files are at an older version. Sync first, or start a branch from here";
+
+/// Why what starts a merge or an undo is off while a merge is in progress.
+const MERGING: &str = "Finish the merge first, or cancel it";
+
+/// Why a file settled in a sync's merge can't return to conflict: the library would mark its sides
+/// up the other way round.
+const SYNCING: &str = "To settle it again, cancel the merge and sync again";
+
 /// One repository instance and its status.
 #[lore_macro::test_pub]
 pub struct Instance {
@@ -94,8 +106,8 @@ pub struct Instance {
     messages: Option<mpsc::Receiver<StatusMessage>>,
     /// The message typed for the next commit.
     commit_message: String,
-    /// The running call commits: its message is cleared once the commit succeeds.
-    committing: bool,
+    /// The message the running call commits with, cleared once the commit succeeds.
+    committing: Option<String>,
     /// The branches, and with them the history, are read again once the running call succeeds.
     reloads: bool,
     /// The running call takes or releases locks, so they are read again once it succeeds.
@@ -177,8 +189,8 @@ pub struct Instance {
     conflict: Option<ConflictEditor>,
     conflict_at: usize,
     by_hand: bool,
-    /// The files the resolve waiting for confirmation covers that still hold conflict markers.
-    still_marked: Vec<String>,
+    /// The files of the merge left with changes not saved, to go on with where they were left.
+    set_aside: Vec<ConflictEditor>,
     /// The view filter's rules being edited, while the view dialog is open.
     view_rules: Option<String>,
     /// A scan waits for the running call to finish.
@@ -216,27 +228,29 @@ struct HistoryRead {
     /// What the running call has read.
     part: HistoryModel,
     messages: Option<mpsc::Receiver<HistoryMessage>>,
-    /// The revisions whose branches are still to be read.
+    /// The revisions whose branches are still to be read, and how many more may be.
     queue: VecDeque<String>,
-    /// No history was shown before, so each branch is shown as soon as it is read.
-    first: bool,
+    left: usize,
 }
 
-/// A file's revisions, as far as they have been read.
+/// A file's revisions, as last read.
 #[lore_macro::test_pub]
 struct FileHistory {
     path: String,
     model: HistoryModel,
+    /// What the running call has read, which replaces the model once it has finished.
+    part: HistoryModel,
     messages: Option<mpsc::Receiver<HistoryMessage>>,
 }
 
 impl FileHistory {
     /// Takes what its call has sent. Returns whether the call has finished.
     fn drain(&mut self) -> bool {
-        let model = &mut self.model;
-        let finished = drain(&mut self.messages, |message| model.apply(message));
+        let part = &mut self.part;
+        let finished = drain(&mut self.messages, |message| part.apply(message));
         if finished {
-            settle(&mut self.model.progress);
+            settle(&mut self.part.progress);
+            self.model = std::mem::take(&mut self.part);
         }
         finished
     }
@@ -257,7 +271,7 @@ impl Instance {
             status: StatusModel::default(),
             messages: None,
             commit_message: String::new(),
-            committing: false,
+            committing: None,
             reloads: false,
             changes_locks: false,
             pending_confirm: None,
@@ -306,7 +320,7 @@ impl Instance {
             conflict: None,
             conflict_at: 0,
             by_hand: false,
-            still_marked: Vec::new(),
+            set_aside: Vec::new(),
             view_rules: None,
             scan_pending: false,
             custom_view: false,
@@ -429,11 +443,9 @@ impl Instance {
         }
     }
 
-    /// Reads the locks the remote holds on every branch.
+    /// Reads the locks the remote holds on every branch. A read started before may miss what
+    /// changed since, so it is left to finish with its messages going nowhere.
     fn load_locks(&mut self, ctx: &egui::Context) {
-        if self.locks.progress == Progress::Running {
-            return;
-        }
         let args = LoreLockFileQueryArgs {
             branch: "".into(),
             owner: "".into(),
@@ -447,11 +459,9 @@ impl Instance {
         );
     }
 
-    /// Reads the instance's branches, and the history once they are known.
+    /// Reads the instance's branches in place of a read started before, and the history once they
+    /// are known.
     fn load_branches(&mut self, ctx: &egui::Context) {
-        if self.branches.progress == Progress::Running {
-            return;
-        }
         self.branches.start();
         self.branch_messages = Some(self.read(
             ctx,
@@ -461,20 +471,30 @@ impl Instance {
         ));
     }
 
-    /// Reads the history again, the current branch's first. What was read before stays until the
-    /// whole of it is there.
+    /// Reads the history again, the current branch's first, which joins what was read before. The
+    /// rest of that stays until the whole history is there.
     fn load_history(&mut self, ctx: &egui::Context) {
         self.history.progress = Progress::Running;
         let args = LoreRevisionHistoryArgs {
+            revision: self.history_start().into(),
             length: self.history_limit,
             ..Default::default()
         };
         self.reading = HistoryRead {
-            first: self.history.revisions.is_empty(),
+            left: OTHER_BRANCHES,
             messages: Some(self.read_history(ctx, args.into())),
             ..HistoryRead::default()
         };
         self.reading.part.start();
+    }
+
+    /// The revision the current branch's history is read from: its latest, which holds what the
+    /// instance is behind on when it is at an older one. Empty is the instance's own revision.
+    #[lore_macro::test_pub]
+    fn history_start(&self) -> &str {
+        let revision = self.status.revision.as_ref();
+        let latest = revision.map_or("", |revision| revision.local.as_str());
+        if is_none(latest) { "" } else { latest }
     }
 
     fn read_history(
@@ -487,37 +507,47 @@ impl Instance {
         })
     }
 
-    /// Takes the branch the history's call has read, and reads the next: those merged into the
-    /// current branch, for the graph to show beside its own line, then the other branches.
+    /// Takes the branch the history's call has read, and reads the next: what the current branch
+    /// doesn't hold of the instance's revision and the remote's, then the other branches, then
+    /// those merged into the current one and no longer listed, for the graph to show beside its
+    /// line.
     // ponytail: one level of merges, and OTHER_BRANCHES in all; a branch merged into one of those
     // keeps a lane that runs to the bottom, and branches past that show no commits.
+    #[lore_macro::test_pub]
     fn history_part_read(&mut self, ctx: &egui::Context) {
         let part = std::mem::take(&mut self.reading.part);
-        if self.reading.found.progress == Progress::Idle {
+        let current = self.reading.found.progress == Progress::Idle;
+        if current {
             if let Progress::Failed(error) = part.progress {
                 self.history.progress = Progress::Failed(error);
+                self.relist();
                 return;
             }
             self.history_more = part.revisions.len() >= self.history_limit as usize;
             self.reading.found.progress = Progress::Done;
             self.reading.found.add(part.revisions);
-            let pushed = self.status.revision.as_ref();
-            let pushed = pushed.and_then(|revision| revision.pushed.clone());
+            let own = self.status.revision.as_ref();
+            let own =
+                own.map(|revision| [Some(revision.revision.clone()), revision.pushed.clone()]);
             let branches = &self.branches.rows;
-            self.reading.queue = pushed
+            self.reading.queue = own
                 .into_iter()
-                .chain(self.reading.found.merged_parents())
+                .flatten()
+                .flatten()
                 .chain(branches.iter().map(|row| row.latest().to_owned()))
-                .take(OTHER_BRANCHES)
+                .chain(self.reading.found.merged_parents())
                 .collect();
         } else {
             // A branch that can't be read is left out.
             self.reading.found.add(part.revisions);
         }
-        while let Some(tip) = self.reading.queue.pop_front() {
-            if tip.is_empty() || self.reading.found.position(&tip).is_some() {
+        while self.reading.left > 0
+            && let Some(tip) = self.reading.queue.pop_front()
+        {
+            if is_none(&tip) || self.reading.found.position(&tip).is_some() {
                 continue;
             }
+            self.reading.left -= 1;
             let args = LoreRevisionHistoryArgs {
                 revision: tip.as_str().into(),
                 only_branch: 1,
@@ -530,11 +560,11 @@ impl Instance {
         }
         if self.reading.messages.is_none() {
             self.history.progress = Progress::Done;
-            self.history.revisions = std::mem::take(&mut self.reading.found.revisions);
-        } else if self.reading.first {
-            self.history
-                .revisions
-                .clone_from(&self.reading.found.revisions);
+            let found = std::mem::take(&mut self.reading.found.revisions);
+            self.history.list(found);
+        } else if current {
+            // The branch's new commits show beside what was read before while the others are read.
+            self.history.add(self.reading.found.revisions.clone());
         } else {
             return;
         }
@@ -551,12 +581,37 @@ impl Instance {
             length,
             depth: 0,
         };
-        let mut model = HistoryModel::default();
+        let (mut model, mut part) = (HistoryModel::default(), HistoryModel::default());
         model.start();
+        part.start();
         FileHistory {
             path: path.to_owned(),
             model,
+            part,
             messages: Some(self.read_history(ctx, args.into())),
+        }
+    }
+
+    /// Reads the histories of files shown again, keeping what was read before until the new
+    /// reads have finished.
+    fn reread_file_histories(&mut self, ctx: &egui::Context) {
+        self.last_changes.clear();
+        // One being read may miss the commit just made.
+        self.last_change = None;
+        if let Some(before) = self.file_history.take() {
+            self.file_history = Some(FileHistory {
+                model: before.model,
+                ..self.read_file_history(ctx, &before.path, FILE_HISTORY_LIMIT)
+            });
+        }
+        if let Some(path) = self.browsed.as_ref().map(|file| file.path.clone())
+            && !self.is_added(&path)
+        {
+            let mut file = self.read_file_history(ctx, &path, LAST_CHANGES);
+            if let Some(before) = self.browsed_history.take() {
+                file.model = before.model;
+            }
+            self.browsed_history = Some(file);
         }
     }
 
@@ -625,6 +680,9 @@ impl Instance {
                 diff.read_again();
             }
             _ => self.diff = Some((self.view, DiffModel::start(path, source, target))),
+        }
+        if let Some((_, diff)) = &mut self.diff {
+            diff.context = context;
         }
     }
 
@@ -720,14 +778,68 @@ impl Instance {
             .map_or("", |revision| revision.branch.as_str())
     }
 
-    /// The incoming revision of a merge in progress.
-    fn merging(&self) -> Option<&str> {
-        self.status.revision.as_ref()?.pending_merge.as_deref()
+    /// The instance is at its branch's latest revision, the only one the library adds a commit to.
+    #[lore_macro::test_pub]
+    fn at_latest(&self) -> bool {
+        let revision = self.status.revision.as_ref();
+        revision
+            .is_some_and(|revision| revision.revision == revision.local || is_none(&revision.local))
     }
 
-    /// Files are staged, which a switch would carry to the other branch.
-    fn staged(&self) -> bool {
-        !self.status.files(Section::Staged).is_empty()
+    /// The revision a merge in progress brings in.
+    fn merging(&self) -> Option<&str> {
+        let revision = self.status.revision.as_ref()?;
+        let merged = revision.pending_merge.as_deref()?;
+        if self.syncing() {
+            return revision.pushed.as_deref().or(Some(merged));
+        }
+        Some(merged)
+    }
+
+    /// The merge in progress is a sync's, of a branch that diverged from the remote's. The library
+    /// makes it the other way round: it merges the instance's revision into the remote's, so its
+    /// own side is the one that comes from the remote.
+    #[lore_macro::test_pub]
+    fn syncing(&self) -> bool {
+        let revision = self.status.revision.as_ref();
+        revision.is_some_and(|revision| revision.pending_merge.as_ref() == Some(&revision.revision))
+    }
+
+    /// The change that settles the files at `paths` by keeping the instance's side whole, or the
+    /// incoming one.
+    #[lore_macro::test_pub]
+    fn keep(&self, yours: bool, paths: Vec<String>) -> Change {
+        if yours == self.syncing() {
+            Change::KeepTheirs(paths)
+        } else {
+            Change::KeepMine(paths)
+        }
+    }
+
+    /// Why switching to another branch is off, if it is: the library refuses it during a merge, and
+    /// files staged would go along to the other branch.
+    #[lore_macro::test_pub]
+    fn switch_off(&self) -> Option<&'static str> {
+        if self.merging().is_some() {
+            Some(MERGING)
+        } else if self.status.files(Section::Staged).is_empty() {
+            None
+        } else {
+            Some("Commit or untick your files to switch")
+        }
+    }
+
+    /// The change that pushes the current branch, with what it holds past an older version the
+    /// instance is at.
+    #[lore_macro::test_pub]
+    fn push(&self) -> Change {
+        Change::Push(self.current_branch().to_owned())
+    }
+
+    /// The branch the instance is on, once it is listed. The list's own mark of the current one is
+    /// as old as the list, which a switch outruns.
+    fn branch(&self) -> Option<&BranchRow> {
+        self.branches.named(self.current_branch())
     }
 
     /// Starts a call that makes `change`, then reads the status. One call runs at a time, so the
@@ -738,7 +850,10 @@ impl Instance {
         }
         let (sink, receiver) = repainting_channel(ctx);
         let any = |wanted: fn(&Change) -> bool| change.steps().iter().any(wanted);
-        self.committing = any(|step| matches!(step, Change::Commit(_)));
+        self.committing = change.steps().iter().find_map(|step| match step {
+            Change::Commit(message) => Some(message.clone()),
+            _ => None,
+        });
         self.changes_locks = any(|step| matches!(step, Change::Lock(_) | Change::Unlock { .. }));
         self.reloads = match &change {
             Change::None => !scan,
@@ -749,7 +864,7 @@ impl Instance {
                         | Change::Unstage(_)
                         | Change::Revert(_)
                         | Change::Resolve(_)
-                        | Change::Unresolve(_)
+                        | Change::Restart(_)
                         | Change::KeepMine(_)
                         | Change::KeepTheirs(_)
                         | Change::Lock(_)
@@ -776,8 +891,11 @@ impl Instance {
         let mut read = false;
         let clean = self.status.files(Section::Unmerged).is_empty();
         let finished = drain(&mut self.messages, |message| {
-            // The status read follows only a change that succeeded.
-            if message == StatusMessage::Begin && self.committing {
+            // The status read follows a commit only once it succeeded. A message typed since is
+            // the next commit's.
+            if message == StatusMessage::Begin
+                && self.committing.as_deref() == Some(self.commit_message.trim())
+            {
                 self.commit_message.clear();
             }
             read |= message == StatusMessage::Complete(Ok(()));
@@ -879,6 +997,7 @@ impl Instance {
 
     /// Brings the pages in line with a status just read, before which there was no conflict
     /// where `clean`.
+    #[lore_macro::test_pub]
     fn status_read(&mut self, ctx: &egui::Context, clean: bool) {
         // A create or clone the home page started is done: the tab holds the repository.
         self.opened = true;
@@ -906,8 +1025,15 @@ impl Instance {
         }
         self.follow_merge(clean);
         self.reread_open(ctx);
-        if self.reloads || self.branches.progress == Progress::Idle {
-            self.last_changes.clear();
+        // A commit just made, here or by another program, is not in the history yet. Until it is
+        // read, the lists stay as they were rather than go empty.
+        let latest = self.history_start();
+        let listed = latest.is_empty() || self.history.position(latest).is_some();
+        if listed {
+            self.relist();
+        }
+        if !listed || self.reloads || self.branches.progress == Progress::Idle {
+            self.reread_file_histories(ctx);
             self.load_branches(ctx);
         }
         let locks_stale =
@@ -915,7 +1041,6 @@ impl Instance {
         if locks_stale && !self.status.local_only() {
             self.load_locks(ctx);
         }
-        self.relist();
     }
 }
 

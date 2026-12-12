@@ -9,7 +9,9 @@ use lore::branch::LoreBranchMetadataGetArgs;
 use lore::interface::LoreEvent;
 use lore::interface::LoreMetadata;
 
+use super::BEHIND;
 use super::Instance;
+use super::MERGING;
 use super::NO_REMOTE;
 use super::frame::switch_to;
 use super::parts::TALL_ROW;
@@ -30,7 +32,7 @@ use crate::branches::BranchRow;
 use crate::branches::MergeCheck;
 use crate::branches::MergeCheckMessage;
 use crate::branches::check_branch_name;
-use crate::history::Listing;
+use crate::history::Count;
 use crate::icon::Icon;
 use crate::status::Progress;
 use crate::theme;
@@ -103,6 +105,7 @@ impl Instance {
     /// Selects the branch called `name` on the page.
     pub(super) fn select_branch(&mut self, ctx: &egui::Context, name: String) {
         self.branches.selected = Some(name);
+        self.list_selected_branch();
         self.read_protected(ctx);
     }
 
@@ -234,12 +237,13 @@ impl Instance {
 
     /// How many commits the branch called `name` lacks of the default one's, and has beside them.
     fn branch_apart(&self, ui: &mut egui::Ui, name: &str) {
-        let Some(&(ahead, behind)) = self.lists.apart.get(name) else {
+        let Some((own, behind)) = self.lists.apart.get(name) else {
             return;
         };
+        let (ahead, behind) = (own.len(), *behind);
         let default = self.default_branch();
         if ahead == 0 {
-            if behind > 0 {
+            if behind.read > 0 {
                 Icon::Merge.show(ui, 14.0, theme::TEXT_SOFT);
                 theme::line(ui, "Merged", theme::TEXT_SOFT)
                     .on_hover_text(format!("{default} holds all its commits"));
@@ -250,16 +254,19 @@ impl Instance {
             (
                 Icon::Down,
                 behind,
-                format!("{} of {default} not in it", words::count(behind, "commit")),
+                format!("{behind} of {default}'s commits are not in it"),
             ),
             (
                 Icon::Up,
-                ahead,
+                Count {
+                    read: ahead,
+                    more: false,
+                },
                 format!("{} not in {default}", words::count(ahead, "commit")),
             ),
         ] {
             theme::cell(ui, 54.0, |ui| {
-                if count > 0 {
+                if count.read > 0 {
                     icon.show(ui, 14.0, theme::TEXT_SOFT);
                     theme::line(ui, count.to_string(), theme::TEXT_SOFT).on_hover_text(hover);
                 }
@@ -269,7 +276,7 @@ impl Instance {
 
     /// The name of the repository's default branch.
     fn default_branch(&self) -> &str {
-        let default = self.branches.rows.iter().find(|row| row.default);
+        let default = self.branches.default_row();
         default.map_or("the default branch", |row| row.name.as_str())
     }
 
@@ -338,13 +345,16 @@ impl Instance {
         };
         let remote = local_only.then_some(NO_REMOTE);
         if !here {
-            let staged = self
-                .staged()
-                .then_some("Commit or untick your files to switch");
-            if item(ui, Icon::Right, "Switch to this branch", staged) {
+            if item(ui, Icon::Right, "Switch to this branch", self.switch_off()) {
                 change = Some(switch_to(&branch.name));
             }
-            if item(ui, Icon::Merge, &format!("Merge into {current}"), remote) {
+            let why = if self.merging().is_some() {
+                Some(MERGING)
+            } else {
+                (!self.at_latest()).then_some(BEHIND)
+            };
+            let label = format!("Merge into {current}");
+            if item(ui, Icon::Merge, &label, remote.or(why)) {
                 merge = true;
             }
         }
@@ -381,23 +391,28 @@ impl Instance {
 
     /// The commits of `branch` that the default branch doesn't hold. Returns the one clicked.
     fn branch_commits(&self, ui: &mut egui::Ui, branch: &BranchRow) -> Option<String> {
-        let default = self.branches.rows.iter().find(|row| row.default);
-        let base = default.filter(|_| !branch.default)?;
-        let commits = self.history.beyond(branch.latest(), Some(base.latest()));
+        if branch.default {
+            return None;
+        }
         divider(ui);
         inset(ui, |ui| {
             let default = self.default_branch();
-            let title = match commits.len() {
-                0 => format!("All its commits are in {default}"),
-                count => format!("{} not in {default}", words::count(count, "commit")),
+            let title = match self.lists.apart.get(&branch.name) {
+                Some((own, _)) if own.is_empty() => format!("All its commits are in {default}"),
+                Some((own, _)) => {
+                    format!("{} not in {default}", words::count(own.len(), "commit"))
+                }
+                None if self.history.progress == Progress::Running => {
+                    "Reading its commits…".to_owned()
+                }
+                // It left the default branch before the oldest commit read, holds a merge of
+                // commits not read, or could not be read.
+                None => format!("Not compared with {default}"),
             };
             heading(ui, title)
         });
         ui.add_space(4.0);
-        let listed: std::collections::HashSet<&str> = commits.iter().map(String::as_str).collect();
-        let listing = Listing::new(&self.history, usize::MAX, |index| {
-            listed.contains(self.history.revisions[index].revision.as_str())
-        });
+        let listing = &self.lists.selected;
         let mut clicked = None;
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
@@ -407,7 +422,7 @@ impl Instance {
             |ui, range| {
                 for at in range {
                     let row = &self.history.revisions[listing.rows[at]];
-                    if self.commit_lines(ui, row, Some((&listing, at))) {
+                    if self.commit_lines(ui, row, Some((listing, at))) {
                         clicked = Some(row.revision.clone());
                     }
                 }

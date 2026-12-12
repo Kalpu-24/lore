@@ -4,8 +4,10 @@
 //! time.
 
 use eframe::egui;
+use lore::interface::LoreFileAction;
 
 use super::Instance;
+use super::SYNCING;
 use super::View;
 use super::parts::FILE_ROW;
 use super::parts::LINE_HEIGHT;
@@ -24,6 +26,7 @@ use crate::conflict::ConflictEditor;
 use crate::conflict::Content;
 use crate::conflict::Side;
 use crate::conflict::marked_up;
+use crate::files::Preview;
 use crate::files::split_path;
 use crate::icon::Icon;
 use crate::status::FileRow;
@@ -53,25 +56,39 @@ enum Row<'a> {
 }
 
 impl Instance {
-    /// Opens the file at `path` to settle its conflicts.
+    /// Opens the file at `path` to settle its conflicts, where it was left if it has changes not
+    /// saved yet.
+    #[lore_macro::test_pub]
     pub(super) fn open_conflict(&mut self, path: &str) {
         self.view = View::Conflicts;
-        if !matches!(&self.conflict, Some(editor) if editor.path == path) {
-            self.conflict = Some(ConflictEditor::open(self.tree.root(), path));
-            self.conflict_at = 0;
-            self.by_hand = false;
-        }
-    }
-
-    /// Opens the first file still in conflict, unless one is open.
-    pub(super) fn open_next_conflict(&mut self) {
-        let files = self.status.files(Section::Unmerged);
-        if let Some(editor) = &self.conflict
-            && files.iter().any(|file| file.path == editor.path)
-        {
+        let root = self.tree.root();
+        // One without changes is read again if another program wrote it since.
+        let keeps = |editor: &ConflictEditor| editor.unsaved() || !editor.outdated(root);
+        if matches!(&self.conflict, Some(editor) if editor.path == path && keeps(editor)) {
             return;
         }
-        match files.first().map(|file| file.path.clone()) {
+        let left = self.set_aside.iter().position(|left| left.path == path);
+        let editor = if let Some(at) = left {
+            self.set_aside.swap_remove(at)
+        } else {
+            let files = self.status.files(Section::Unmerged);
+            let file = files.iter().find(|file| file.path == path);
+            let added = file.is_some_and(|file| file.action == LoreFileAction::Add);
+            ConflictEditor::open(root, path, added)
+        };
+        let before = self.conflict.replace(editor);
+        self.set_aside
+            .extend(before.filter(ConflictEditor::unsaved));
+        self.conflict_at = 0;
+        self.by_hand = false;
+    }
+
+    /// Opens the file being settled if it is still in conflict, and else the first that is.
+    pub(super) fn open_next_conflict(&mut self) {
+        let files = self.status.files(Section::Unmerged);
+        let open = self.conflict.as_ref().map(|editor| &editor.path);
+        let open = files.iter().find(|file| Some(&file.path) == open);
+        match open.or(files.first()).map(|file| file.path.clone()) {
             Some(path) => self.open_conflict(&path),
             None => self.conflict = None,
         }
@@ -80,8 +97,14 @@ impl Instance {
     /// Follows the merge in progress after a status read: to its next file in conflict, and away
     /// from the page once there is no merge. A merge whose conflicts were not there before,
     /// when it was `clean`, brings the page up.
+    #[lore_macro::test_pub]
     pub(super) fn follow_merge(&mut self, clean: bool) {
-        let conflicts = !self.status.files(Section::Unmerged).is_empty();
+        let files = self.status.files(Section::Unmerged);
+        let conflicts = !files.is_empty();
+        // What was typed for a file settled since, or for a merge that ended, is not for the next.
+        let open = |editor: &ConflictEditor| files.iter().any(|file| file.path == editor.path);
+        self.set_aside.retain(open);
+        self.conflict = self.conflict.take().filter(open);
         if conflicts && clean {
             self.view = View::Conflicts;
         }
@@ -92,7 +115,6 @@ impl Instance {
             self.open_next_conflict();
         } else {
             self.view = View::Home;
-            self.conflict = None;
         }
     }
 
@@ -120,29 +142,34 @@ impl Instance {
     /// The files still to settle, then those settled.
     fn conflict_list(&mut self, ui: &mut egui::Ui) {
         let open = self.status.files(Section::Unmerged);
-        let staged = self.status.files(Section::Staged).iter();
-        let settled: Vec<&FileRow> = staged.filter(|file| file.resolved).collect();
-        let mut rows = vec![Row::Title(match open.len() {
-            0 => "Every conflict is settled".to_owned(),
-            count => format!("{count} to settle"),
-        })];
-        rows.extend(open.iter().map(Row::Open));
-        if !settled.is_empty() {
-            rows.push(Row::Title("Settled".to_owned()));
-            rows.extend(settled.into_iter().map(Row::Settled));
-        }
+        let staged = self.status.files(Section::Staged);
+        let settled = &self.status.settled;
+        // Each part is under its title.
+        let second = 1 + open.len();
+        let rows = match settled.len() {
+            0 => second,
+            count => second + 1 + count,
+        };
+        let row = |at: usize| match at {
+            0 if open.is_empty() => Row::Title("Every conflict is settled".to_owned()),
+            0 => Row::Title(format!("{} to settle", open.len())),
+            at if at < second => Row::Open(&open[at - 1]),
+            at if at == second => Row::Title("Settled".to_owned()),
+            at => Row::Settled(&staged[settled[at - second - 1]]),
+        };
         let shown = self.conflict.as_ref().map(|editor| editor.path.clone());
         let mut opened = None;
         let mut unsettle = None;
         let idle = self.idle();
+        let syncing = self.syncing();
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
             FILE_ROW,
-            rows.len(),
+            rows,
             |ui, range| {
-                for row in &rows[range] {
-                    let (file, settled) = match row {
+                for at in range {
+                    let (file, settled) = match row(at) {
                         Row::Title(text) => {
                             let size = egui::vec2(ui.available_width(), FILE_ROW);
                             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -176,8 +203,15 @@ impl Instance {
                     let response = response.on_hover_text(&file.path);
                     if settled {
                         response.context_menu(|ui| {
-                            let back = egui::Button::new("Return to conflict");
-                            if ui.add_enabled(idle, back).clicked() {
+                            let back = egui::Button::new("Return to conflict…");
+                            let back = ui
+                                .add_enabled(idle && !syncing, back)
+                                .on_disabled_hover_text(if syncing {
+                                    SYNCING
+                                } else {
+                                    "Working…"
+                                });
+                            if back.clicked() {
                                 unsettle = Some(file.path.clone());
                             }
                         });
@@ -190,14 +224,13 @@ impl Instance {
         if let Some(path) = opened {
             self.open_conflict(&path);
         } else if let Some(path) = unsettle {
-            self.run(ui.ctx(), false, Change::Unresolve(vec![path]));
+            self.pending_confirm = Some(Change::Restart(vec![path]));
         }
     }
 
     /// Settles every file left at once.
     fn settle_all(&mut self, ui: &mut egui::Ui) {
-        let paths = self.status.paths(Section::Unmerged);
-        let on = self.idle() && !paths.is_empty();
+        let on = self.idle() && !self.status.files(Section::Unmerged).is_empty();
         ui.add_enabled_ui(on, |ui| {
             ui.spacing_mut().interact_size.y = 32.0;
             let (icon, chevron) = (Icon::CheckAll.atom(), Icon::ChevronDown.atom());
@@ -211,27 +244,52 @@ impl Instance {
                 ),
             );
             egui::Popup::menu(&button).show(|ui| {
-                if ui.button("Keep yours for all").clicked() {
-                    self.run(ui.ctx(), false, Change::KeepMine(paths.clone()));
-                }
-                if ui.button("Keep theirs for all").clicked() {
-                    self.run(ui.ctx(), false, Change::KeepTheirs(paths.clone()));
+                for (label, yours) in [
+                    ("Keep yours for all…", true),
+                    ("Keep theirs for all…", false),
+                ] {
+                    if ui.button(label).clicked() {
+                        let paths = self.status.paths(Section::Unmerged);
+                        self.pending_confirm = Some(self.keep(yours, paths));
+                    }
                 }
                 ui.separator();
                 let as_are = ui
                     .button("The files are right as they are")
                     .on_hover_text("For files you settled in another program");
                 if as_are.clicked() {
-                    self.still_marked = marked_up(self.tree.root(), &paths);
-                    let change = Change::Resolve(paths.clone());
-                    if self.still_marked.is_empty() {
-                        self.run(ui.ctx(), false, change);
-                    } else {
-                        self.pending_confirm = Some(change);
-                    }
+                    self.settle_as_they_are(ui.ctx());
                 }
             });
         });
+    }
+
+    /// Marks every file left as settled with what the working tree holds, or says which still hold
+    /// conflict markers, as the library leaves those in conflict without a word, or have changes
+    /// made here and not saved.
+    #[lore_macro::test_pub]
+    fn settle_as_they_are(&mut self, ctx: &egui::Context) {
+        let paths = self.status.paths(Section::Unmerged);
+        let marked = marked_up(self.tree.root(), &paths);
+        // What was settled of these here is not in the working tree.
+        let open = self.conflict.iter().chain(&self.set_aside);
+        let unsaved: Vec<&str> = open
+            .filter(|editor| editor.unsaved())
+            .map(|editor| editor.path.as_str())
+            .collect();
+        if !marked.is_empty() {
+            self.status.warning = Some(format!(
+                "Conflict markers are left in {}. Settle those files first.",
+                marked.join(", ")
+            ));
+        } else if !unsaved.is_empty() {
+            self.status.warning = Some(format!(
+                "You changed {} here and have not saved it. Settle it, or start it over, first.",
+                unsaved.join(", ")
+            ));
+        } else {
+            self.run(ctx, false, Change::Resolve(paths));
+        }
     }
 
     /// The name of a side of the merge over its lines: whose it is, with its branch and who last
@@ -248,7 +306,10 @@ impl Instance {
             let revision = self.merging().map(str::to_owned);
             ("Theirs", self.merged_branch(), revision)
         };
-        let id = self.branches.named(&branch).map(|row| row.id.as_str());
+        // A sync merges two copies of one branch.
+        let named = self.branches.named(&branch);
+        let named = named.or_else(|| self.branch().filter(|_| self.syncing()));
+        let id = named.map(|row| row.id.as_str());
         let colour = id.map_or(theme::TEXT_SOFT, |id| self.branch_colour(id));
         let by = revision
             .and_then(|revision| self.revision(&revision))
@@ -296,7 +357,7 @@ impl Instance {
                             self.by_hand = !self.by_hand;
                         }
                     }
-                    if matches!(editor.content, Content::Text { unsaved: true, .. }) {
+                    if editor.unsaved() || editor.error.is_some() {
                         reopen = theme::action_or_icon(ui, Icon::Undo, "Start over", compact)
                             .on_hover_text("Read the file again as the merge left it")
                             .clicked();
@@ -362,17 +423,14 @@ impl Instance {
             }
         });
         if reopen {
-            editor = ConflictEditor::open(self.tree.root(), &editor.path);
+            editor.reopen(self.tree.root());
         }
         let mut change = None;
         match asked {
             Some(Settle::Take(side)) => editor.take(self.conflict_at, side),
             Some(Settle::Keep(keep)) => change = Some(keep),
             Some(Settle::Done) => {
-                editor.error = editor
-                    .save(self.tree.root())
-                    .err()
-                    .map(|err| format!("could not save the file: {err}"));
+                editor.error = editor.save(self.tree.root()).err();
                 if editor.error.is_none() {
                     change = Some(Change::Resolve(vec![editor.path.clone()]));
                 }
@@ -464,13 +522,24 @@ impl Instance {
         &self,
         ui: &mut egui::Ui,
         path: &str,
-        current: &crate::files::Preview,
-        incoming: &crate::files::Preview,
+        current: &Preview,
+        incoming: &Preview,
         idle: bool,
     ) -> Option<Settle> {
         let mut asked = None;
         inset(ui, |ui| {
-            let question = "Both branches changed this file. Which one do you want to keep?";
+            let deleted = [current, incoming].map(|side| matches!(side, Preview::Missing));
+            let question = match deleted {
+                [true, _] => {
+                    "The other branch has this file here, and yours doesn't. Which one do you \
+                     want to keep?"
+                }
+                [_, true] => {
+                    "Your branch has this file here, and the other one doesn't. Which one do you \
+                     want to keep?"
+                }
+                _ => "Both branches changed this file. Which one do you want to keep?",
+            };
             ui.add(egui::Label::new(theme::semibold(question, 14.5)).wrap());
         });
         ui.add_space(12.0);
@@ -478,22 +547,22 @@ impl Instance {
         ui.columns(2, |columns| {
             let paths = || vec![path.to_owned()];
             for (column, yours, preview, label, keep) in [
-                (0, true, current, "Keep yours", Change::KeepMine(paths())),
-                (
-                    1,
-                    false,
-                    incoming,
-                    "Keep theirs",
-                    Change::KeepTheirs(paths()),
-                ),
+                (0, true, current, "Keep yours", self.keep(true, paths())),
+                (1, false, incoming, "Keep theirs", self.keep(false, paths())),
             ] {
+                let deleted = matches!(preview, Preview::Missing);
+                let label = if deleted { "Delete the file" } else { label };
                 let ui = &mut columns[column];
                 inset(ui, |ui| self.side_title(ui, yours));
                 ui.add_space(6.0);
                 let size = egui::vec2(ui.available_width(), height);
                 ui.allocate_ui(size, |ui| {
                     ui.set_min_size(size);
-                    ui.push_id(column, |ui| preview_view(ui, preview, true));
+                    if deleted {
+                        empty_list(ui, "No file here");
+                    } else {
+                        ui.push_id(column, |ui| preview_view(ui, preview, true));
+                    }
                 });
                 ui.add_enabled_ui(idle, |ui| {
                     if theme::action(ui, Icon::CheckCircle, label).clicked() {
@@ -515,20 +584,23 @@ fn edit_result(
     idle: bool,
 ) -> Option<Settle> {
     let count = editor.remaining();
+    let stray = editor.stray_marker();
     let Content::Text { result, .. } = &mut editor.content else {
         return None;
     };
+    let ready = idle && count == 0 && !stray;
     let mut settle = false;
     bar(ui, |ui| {
         let size = egui::vec2(0.0, 30.0);
         let label = theme::semibold("Settle file", 13.5);
-        settle = theme::primary(ui, (Icon::Check.atom(), label), idle && count == 0, size)
+        settle = theme::primary(ui, (Icon::Check.atom(), label), ready, size)
             .on_hover_text("Save the result and mark the file settled")
             .on_disabled_hover_text("Settle every conflict first")
             .clicked();
         title(ui, |ui| {
             heading(ui, "Result");
             let left = match count {
+                0 if stray => "Delete the conflict marker left in it".to_owned(),
                 0 => "Every conflict in it is settled".to_owned(),
                 count => format!("{} left", words::count(count, "conflict")),
             };
