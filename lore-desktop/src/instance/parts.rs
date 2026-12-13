@@ -72,14 +72,18 @@ pub fn listing_page() -> egui::Frame {
 }
 
 /// The bar over a list, which `contents` fills from the right: its actions, then its [`title`].
+/// A line under it parts it from the list.
 pub fn bar<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let size = egui::vec2(ui.available_width(), 32.0);
     let layout = egui::Layout::right_to_left(egui::Align::Center);
-    ui.allocate_ui_with_layout(size, layout, |ui| {
+    let bar = ui.allocate_ui_with_layout(size, layout, |ui| {
         ui.set_min_size(size);
         contents(ui)
-    })
-    .inner
+    });
+    ui.add_space(10.0);
+    theme::rule(ui, bar.response.rect.x_range(), ui.cursor().top());
+    ui.add_space(1.0);
+    bar.inner
 }
 
 /// The left of a [`bar`], in line with what the rows below it hold.

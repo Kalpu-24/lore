@@ -37,10 +37,11 @@ instance to open.
    Or start the client with no path, press **Add existing** on the home page, and pick the
    instance's root folder.
 
-3. **Open more instances.** Press the repository's name at the top left. **Open another in a new
-   tab** adds a tab, and **All repositories** returns this one to the home page. Tabs show once there
-   is more than one. The client remembers the open instances when it closes, and opens them again
-   next time. It keeps them in its per-user data directory:
+3. **Open more instances.** Press the repository's name at the top left. The menu lists the open
+   instances to switch to, and **All repositories** goes to the home page, where opening another
+   adds it to the list; one already open is shown rather than opened twice. **Close repository**
+   takes the instance off the list, and leaves its files as they are. The client remembers the open
+   instances when it closes, and opens them again next time. It keeps them in its per-user data directory:
 
    | Platform | Directory |
    | --- | --- |

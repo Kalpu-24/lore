@@ -244,9 +244,12 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response
     response.on_hover_text(label)
 }
 
+/// How wide a [`checkbox`] is.
+pub const CHECKBOX: f32 = 16.0;
+
 /// A checkbox without a label: ticked, clear, or `None` for partly ticked.
 pub fn checkbox(ui: &mut egui::Ui, ticked: Option<bool>, label: &str) -> egui::Response {
-    const SIDE: f32 = 16.0;
+    const SIDE: f32 = CHECKBOX;
     let size = egui::vec2(SIDE, ui.spacing().interact_size.y);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let enabled = ui.is_enabled();
@@ -282,13 +285,27 @@ pub fn checkbox(ui: &mut egui::Ui, ticked: Option<bool>, label: &str) -> egui::R
 }
 
 /// A row of a list, as wide as the list and `height` high, filled while it is `selected` or the
-/// pointer is over it. `contents` draws in it from the left and is told whether the pointer is.
-/// The whole row is a button named `label`; what `contents` adds to it takes clicks of its own.
+/// pointer is over it, over a line that parts it from the next. `contents` draws in it from the
+/// left and is told whether the pointer is. The whole row is a button named `label`; what
+/// `contents` adds to it takes clicks of its own.
 pub fn row<R>(
     ui: &mut egui::Ui,
     height: f32,
     selected: bool,
     label: &str,
+    contents: impl FnOnce(&mut egui::Ui, bool) -> R,
+) -> (egui::Response, R) {
+    row_from(ui, height, selected, label, Some(0.0), contents)
+}
+
+/// A [`row`] whose line starts `from` in from its left, past what lines up with the rows beside
+/// it, such as a graph. A row that stands alone rather than in a list, with `None`, has none.
+pub fn row_from<R>(
+    ui: &mut egui::Ui,
+    height: f32,
+    selected: bool,
+    label: &str,
+    from: Option<f32>,
     contents: impl FnOnce(&mut egui::Ui, bool) -> R,
 ) -> (egui::Response, R) {
     let size = egui::vec2(ui.available_width(), height);
@@ -300,6 +317,11 @@ pub fn row<R>(
     if selected || over || response.has_focus() {
         ui.painter().rect_filled(rect, RADIUS, HOVER);
     }
+    if let Some(from) = from.filter(|from| *from < rect.width()) {
+        // Halfway to the next row.
+        let y = rect.bottom() + ui.spacing().item_spacing.y / 2.0;
+        rule(ui, (rect.left() + from)..=rect.right(), y);
+    }
     let mut row = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(response.id)
@@ -310,6 +332,11 @@ pub fn row<R>(
     row.style_mut().interaction.selectable_labels = false;
     let inner = contents(&mut row, over);
     (response, inner)
+}
+
+/// Draws a thin line across `x` at `y`, between the parts of a list.
+pub fn rule(ui: &egui::Ui, x: impl Into<egui::Rangef>, y: f32) {
+    ui.painter().hline(x, y, egui::Stroke::new(1.0, BORDER));
 }
 
 /// The space between the edge of a [`row`] and what it holds.
@@ -389,7 +416,7 @@ pub fn nav_item(
     waiting: usize,
     active: bool,
 ) -> egui::Response {
-    let (response, ()) = row(ui, 36.0, active, label, |ui, over| {
+    let (response, ()) = row_from(ui, 36.0, active, label, None, |ui, over| {
         let colour = if active || over { TEXT } else { TEXT_SOFT };
         ui.add_space(3.0);
         icon.show(ui, 18.0, tint.unwrap_or(colour));

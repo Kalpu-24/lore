@@ -245,7 +245,7 @@ impl Instance {
             Hit::File(path) if purpose == Purpose::Lock => {
                 self.run(ctx, false, Change::Lock(vec![path]));
             }
-            Hit::File(path) => self.browse_to(ctx, &path),
+            Hit::File(path) => self.show_file(ctx, &path),
             Hit::Commit(revision) => self.show_revision(ctx, &revision),
             Hit::Branch(name) => {
                 self.view = View::Branches;

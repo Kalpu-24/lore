@@ -34,13 +34,11 @@ use crate::branches::MergeCheckMessage;
 use crate::conflict::ConflictEditor;
 use crate::diff::DiffMessage;
 use crate::diff::DiffModel;
-use crate::files::Browser;
 use crate::files::FileTree;
 use crate::files::Preview;
 use crate::files::read_preview;
 use crate::history::HistoryMessage;
 use crate::history::HistoryModel;
-use crate::history::RevisionRow;
 use crate::history::is_none;
 use crate::home::HomeAction;
 use crate::home::HomeState;
@@ -67,7 +65,6 @@ mod branches;
 mod changes;
 mod conflicts;
 mod dialogs;
-mod files;
 mod finder;
 mod frame;
 mod history;
@@ -80,9 +77,8 @@ const HISTORY_LIMIT: u32 = 500;
 const OTHER_BRANCHES: usize = 40;
 const OTHER_LIMIT: u32 = 200;
 
-/// The most revisions a file's history lists, and how many the file browser shows of it.
+/// The most revisions a file's history lists.
 const FILE_HISTORY_LIMIT: u32 = 200;
-const LAST_CHANGES: u32 = 5;
 
 /// Why what needs a remote is off for a repository with only local data.
 const NO_REMOTE: &str = "This repository has only local data: there is no remote";
@@ -166,20 +162,13 @@ pub struct Instance {
     newly_read: Option<String>,
     /// The path last given to `newly_read`.
     recorded: Option<String>,
-    /// The user asked for a tab beside this one.
-    wants_tab: bool,
+    /// What the user asked of the window, since it last asked.
+    wanted: Option<Wanted>,
 
-    /// The changed files, and the one of them open.
+    /// The changed files or all of them, and the file open.
     tree: FileTree,
     tree_filter: Option<String>,
     open: Option<OpenFile>,
-    /// The folder browsed, and the file selected in it with its last revisions.
-    browser: Browser,
-    browsed: Option<OpenFile>,
-    browsed_history: Option<FileHistory>,
-    /// The last revision of each file the browser showed, and the one being read.
-    last_changes: HashMap<String, Option<RevisionRow>>,
-    last_change: Option<FileHistory>,
     /// A Markdown preview shows its source rather than the rendered text.
     markdown_source: bool,
     finder: Option<Finder>,
@@ -208,15 +197,25 @@ impl Drop for Instance {
 /// The page a tab shows beside its navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
-    /// The changed files, the next commit and the latest ones.
+    /// The changed files or all of them, the next commit and the latest ones.
     #[default]
     Home,
-    Files,
     History,
     Branches,
     Locks,
     /// The files a merge left in conflict.
     Conflicts,
+}
+
+/// What the user asked of the window from a repository's menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wanted {
+    /// The page of all the repositories.
+    Home,
+    /// The repository open at this path.
+    Repository(String),
+    /// Closing this repository.
+    Close,
 }
 
 /// A read of the repository's history, one branch after another.
@@ -306,15 +305,10 @@ impl Instance {
             home: HomeState::default(),
             newly_read: None,
             recorded: None,
-            wants_tab: false,
+            wanted: None,
             tree: FileTree::default(),
             tree_filter: None,
             open: None,
-            browser: Browser::default(),
-            browsed: None,
-            browsed_history: None,
-            last_changes: HashMap::new(),
-            last_change: None,
             markdown_source: false,
             finder: None,
             conflict: None,
@@ -333,9 +327,9 @@ impl Instance {
         self.newly_read.take()
     }
 
-    /// Whether the user has asked for a tab beside this one since the last call.
-    pub fn take_wants_tab(&mut self) -> bool {
-        std::mem::take(&mut self.wants_tab)
+    /// What the user has asked of the window since the last call.
+    pub fn take_wanted(&mut self) -> Option<Wanted> {
+        self.wanted.take()
     }
 
     /// Shows another repository, or the home page for an empty `path`, with nothing left of the
@@ -592,26 +586,14 @@ impl Instance {
         }
     }
 
-    /// Reads the histories of files shown again, keeping what was read before until the new
-    /// reads have finished.
+    /// Reads the history of the file shown again, keeping what was read before until the new
+    /// read has finished.
     fn reread_file_histories(&mut self, ctx: &egui::Context) {
-        self.last_changes.clear();
-        // One being read may miss the commit just made.
-        self.last_change = None;
         if let Some(before) = self.file_history.take() {
             self.file_history = Some(FileHistory {
                 model: before.model,
                 ..self.read_file_history(ctx, &before.path, FILE_HISTORY_LIMIT)
             });
-        }
-        if let Some(path) = self.browsed.as_ref().map(|file| file.path.clone())
-            && !self.is_added(&path)
-        {
-            let mut file = self.read_file_history(ctx, &path, LAST_CHANGES);
-            if let Some(before) = self.browsed_history.take() {
-                file.model = before.model;
-            }
-            self.browsed_history = Some(file);
         }
     }
 
@@ -620,8 +602,7 @@ impl Instance {
         if self.status.user.is_none() || self.status.local_only() {
             return;
         }
-        let files = [&self.file_history, &self.browsed_history];
-        let files = files.into_iter().flatten();
+        let files = self.file_history.iter();
         let people: Vec<LoreString> = self
             .history
             .revisions
@@ -934,16 +915,7 @@ impl Instance {
         }) {
             settle(&mut self.history.changes_progress);
         }
-        let mut named = false;
-        for file in [&mut self.file_history, &mut self.browsed_history] {
-            named |= file.as_mut().is_some_and(FileHistory::drain);
-        }
-        if self.last_change.as_mut().is_some_and(FileHistory::drain)
-            && let Some(file) = self.last_change.take()
-        {
-            let last = file.model.revisions.into_iter().next();
-            self.last_changes.insert(file.path, last);
-        }
+        let mut named = self.file_history.as_mut().is_some_and(FileHistory::drain);
         if let Some((_, diff)) = &mut self.diff
             && drain(&mut self.diff_messages, |message| diff.apply(message))
         {
@@ -1020,9 +992,6 @@ impl Instance {
                 .into_iter()
                 .flat_map(|section| self.status.files(section)),
         );
-        if self.view == View::Files {
-            self.browser.read(&self.tree);
-        }
         self.follow_merge(clean);
         self.reread_open(ctx);
         // A commit just made, here or by another program, is not in the history yet. Until it is

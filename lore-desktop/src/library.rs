@@ -121,6 +121,27 @@ pub fn folder_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// Whether paths `a` and `b` name the same folder, whatever separators end them, and on Windows
+/// whichever separators and case they use.
+pub fn same_path(a: &str, b: &str) -> bool {
+    let (a, b) = (
+        a.trim_end_matches(['/', '\\']),
+        b.trim_end_matches(['/', '\\']),
+    );
+    if cfg!(windows) {
+        let fold = |c: char| {
+            if c == '\\' {
+                '/'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        };
+        a.len() == b.len() && a.chars().map(fold).eq(b.chars().map(fold))
+    } else {
+        a == b
+    }
+}
+
 /// The indexes of the `names`, paths or repository names, that contain `query` whatever its case,
 /// in their order, or by their last segment when `by_name`.
 pub fn matching(names: &[String], query: &str, by_name: bool) -> Vec<usize> {

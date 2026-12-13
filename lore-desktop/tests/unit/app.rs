@@ -19,6 +19,7 @@ use lore_desktop::history::RevisionRow;
 use lore_desktop::instance::Instance;
 use lore_desktop::instance::OpenFile;
 use lore_desktop::instance::View;
+use lore_desktop::instance::Wanted;
 use lore_desktop::library::Library;
 use lore_desktop::status::FileRow;
 use lore_desktop::status::Progress;
@@ -69,6 +70,11 @@ fn remembered_instances_open_as_tabs_with_the_opened_one_active() {
     assert_eq!(titles(&app), ["a", "c"]);
     assert_eq!(app.active, 1);
     assert_eq!(app.open_paths(), ["/w/a", "/w/c/"]);
+
+    // A path given again, ending in a separator or not, opens once.
+    let app = LoreDesktop::new(paths(&["/w/a", "/w/b", "/w/a/"]), Some("/w/b/".to_owned()));
+    assert_eq!(titles(&app), ["a", "b"]);
+    assert_eq!(app.active, 1);
 }
 
 #[test]
@@ -156,7 +162,7 @@ fn an_empty_tab_draws_the_home_page_with_the_library() {
 }
 
 #[test]
-fn the_files_view_draws_its_tree_and_a_markdown_preview() {
+fn home_draws_all_the_files_and_a_markdown_preview() {
     let dir = TempDir::new("desktop-files-view-");
     let readme = dir.child("README.md");
     std::fs::write(
@@ -167,10 +173,9 @@ fn the_files_view_draws_its_tree_and_a_markdown_preview() {
     let root = dir.path().to_str().unwrap().to_owned();
     let mut app = LoreDesktop::new(vec![root.clone()], None);
     let tab = &mut app.tabs[0];
-    tab.view = View::Files;
     tab.tree.open(&root);
-    tab.browser.show(&tab.tree, "");
-    tab.browsed = Some(OpenFile {
+    tab.tree.set_all(true);
+    tab.open = Some(OpenFile {
         path: "README.md".to_owned(),
         preview: read_preview(&readme),
         written: None,
@@ -180,7 +185,33 @@ fn the_files_view_draws_its_tree_and_a_markdown_preview() {
         let (shapes, _) = draw(&mut app, 1);
         assert!(shapes > 0);
     }
-    assert_eq!(app.tabs[0].browser.entries.len(), 1);
+    assert_eq!(app.tabs[0].tree.rows.len(), 1);
+}
+
+#[test]
+fn the_repository_menu_switches_without_opening_one_twice() {
+    let mut app = LoreDesktop::new(paths(&["a", "b"]), Some("a".to_owned()));
+    app.tabs[0].wanted = Some(Wanted::Repository("b".to_owned()));
+    draw(&mut app, 1);
+    assert_eq!(app.active, 1);
+
+    // All repositories leaves the open ones open.
+    app.tabs[1].wanted = Some(Wanted::Home);
+    draw(&mut app, 1);
+    assert_eq!(titles(&app), ["a", "b", "Home"]);
+    assert_eq!(app.active, 2);
+    assert_eq!(app.open_paths(), ["a", "b"]);
+
+    // Opening one already open from there shows it, rather than a second of it.
+    app.tabs[2] = lore_desktop::instance::Instance::new("a/".to_owned());
+    assert!(app.keep_one_per_path());
+    assert_eq!(titles(&app), ["a", "b"]);
+    assert_eq!(app.active, 0);
+    assert!(!app.keep_one_per_path());
+
+    app.tabs[0].wanted = Some(Wanted::Close);
+    draw(&mut app, 1);
+    assert_eq!(titles(&app), ["b"]);
 }
 
 #[test]
@@ -440,6 +471,95 @@ fn escape_closes_a_dialog_before_the_filter_under_it() {
     }
 }
 
+/// Draws a frame of `app` in `ctx`, with `key` and `modifiers` pressed and let go in it when
+/// given.
+fn frame_with_key(
+    ctx: &egui::Context,
+    app: &mut LoreDesktop,
+    key: Option<(egui::Key, egui::Modifiers)>,
+) {
+    let events = key.map_or_else(Vec::new, |(key, modifiers)| {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    });
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(960.0, 640.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| app.show(ui)).textures_delta.clear();
+}
+
+#[test]
+fn the_search_shortcut_waits_for_a_dialog_to_close() {
+    let mut app = window_with(3);
+    app.tabs[0].pending_confirm = Some(Change::AbortMerge);
+    let ctx = egui::Context::default();
+    lore_desktop::theme::apply(&ctx);
+    let find = Some((egui::Key::P, egui::Modifiers::COMMAND));
+    frame_with_key(&ctx, &mut app, None);
+    frame_with_key(&ctx, &mut app, find);
+    assert!(app.tabs[0].finder.is_none());
+    app.tabs[0].pending_confirm = None;
+    frame_with_key(&ctx, &mut app, None);
+    frame_with_key(&ctx, &mut app, find);
+    assert!(app.tabs[0].finder.is_some());
+}
+
+#[test]
+fn f5_refreshes_once_no_dialog_is_open() {
+    let mut app = window_with(3);
+    app.tabs[0].pending_confirm = Some(Change::AbortMerge);
+    let ctx = egui::Context::default();
+    lore_desktop::theme::apply(&ctx);
+    let refresh = Some((egui::Key::F5, egui::Modifiers::NONE));
+    frame_with_key(&ctx, &mut app, None);
+    frame_with_key(&ctx, &mut app, refresh);
+    assert!(!app.tabs[0].status.is_running());
+    app.tabs[0].pending_confirm = None;
+    frame_with_key(&ctx, &mut app, None);
+    frame_with_key(&ctx, &mut app, refresh);
+    assert!(app.tabs[0].status.is_running());
+}
+
+#[test]
+fn a_file_found_opens_among_all_files_and_stays_open_while_on_disk() {
+    let dir = TempDir::new("desktop-show-file-");
+    std::fs::create_dir(dir.child("a")).unwrap();
+    std::fs::write(dir.child("a/b.txt"), "text").unwrap();
+    std::fs::write(dir.child("top.txt"), "text").unwrap();
+    let root = dir.path().to_str().unwrap().to_owned();
+    let mut tab = Instance::new(root.clone());
+    tab.tree.open(&root);
+    let ctx = egui::Context::default();
+
+    tab.show_file(&ctx, "a/b.txt");
+    assert!(tab.tree.all());
+    let rows: Vec<_> = tab.tree.rows.iter().map(|row| row.path.as_str()).collect();
+    assert_eq!(rows, ["a", "a/b.txt", "top.txt"]);
+    assert_eq!(
+        tab.open.as_ref().map(|file| file.path.as_str()),
+        Some("a/b.txt")
+    );
+
+    // Unchanged, it stays open while all the files are shown and it is on disk.
+    tab.reread_open(&ctx);
+    assert!(tab.open.is_some());
+    std::fs::remove_file(dir.child("a/b.txt")).unwrap();
+    tab.reread_open(&ctx);
+    assert!(tab.open.is_none());
+}
+
 #[test]
 fn files_changed_here_are_not_settled_as_they_are_on_disk() {
     let dir = TempDir::new("desktop-as-they-are-");
@@ -615,7 +735,6 @@ fn every_view_draws_with_a_merge_in_conflict_and_commits_to_list() {
 
     for view in [
         View::Home,
-        View::Files,
         View::History,
         View::Branches,
         View::Locks,

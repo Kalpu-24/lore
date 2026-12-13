@@ -307,11 +307,7 @@ fn card_list(ui: &mut egui::Ui, indexes: &[usize], mut row: impl FnMut(&mut egui
         ui.spacing_mut().item_spacing.y = 0.0;
         for (position, &index) in indexes.iter().enumerate() {
             if position > 0 {
-                ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    ui.cursor().top(),
-                    egui::Stroke::new(1.0, theme::BORDER),
-                );
+                theme::rule(ui, ui.max_rect().x_range(), ui.cursor().top());
             }
             ui.push_id(index, |ui| row(ui, index));
         }

@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The application window: a tab per open repository instance.
+//! The application window: the repository instances open in it, one shown at a time, which its
+//! menu switches between.
 
 use eframe::egui;
 
-use crate::icon::Icon;
 use crate::instance::Instance;
+use crate::instance::Wanted;
 use crate::library::Library;
-use crate::theme;
+use crate::library::same_path;
 
 /// The key the open instances are stored under, in eframe's per-user storage.
 const OPEN_INSTANCES: &str = "open_instances";
@@ -17,7 +18,10 @@ const LIBRARY: &str = "library";
 /// The desktop client's window.
 #[lore_macro::test_pub]
 pub struct LoreDesktop {
+    /// The repository instances open, kept while another is shown so their calls finish and
+    /// they come back as they were; one with no path is the page of all the repositories.
     tabs: Vec<Instance>,
+    /// The one shown.
     active: usize,
     /// The window had focus last frame.
     focused: bool,
@@ -28,11 +32,15 @@ impl LoreDesktop {
     /// A window on the instances open when the client last closed, and on `opened`, the path
     /// given on the command line, which becomes the active tab.
     pub fn new(remembered: Vec<String>, opened: Option<String>) -> Self {
-        let mut paths = remembered;
-        paths.retain(|path| !path.trim().is_empty());
+        let mut paths: Vec<String> = Vec::new();
+        for path in remembered {
+            if !path.trim().is_empty() && !paths.iter().any(|kept| same_path(kept, &path)) {
+                paths.push(path);
+            }
+        }
         let mut active = 0;
         if let Some(opened) = opened {
-            active = if let Some(index) = paths.iter().position(|path| *path == opened) {
+            active = if let Some(index) = paths.iter().position(|path| same_path(path, &opened)) {
                 index
             } else {
                 paths.push(opened);
@@ -73,53 +81,6 @@ impl LoreDesktop {
             .collect()
     }
 
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        let mut close = None;
-        ui.horizontal_wrapped(|ui| {
-            for (index, tab) in self.tabs.iter().enumerate() {
-                let active = index == self.active;
-                let (fill, colour) = if active {
-                    (theme::PRESSED, theme::TEXT)
-                } else {
-                    (egui::Color32::TRANSPARENT, theme::TEXT_WEAK)
-                };
-                egui::Frame::new()
-                    .fill(fill)
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(4, 2))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.visuals_mut().override_text_color = Some(colour);
-                        let icon = if tab.opened() { Icon::Box } else { Icon::Home };
-                        let title = egui::Button::new((icon.atom(), tab.title())).frame(false);
-                        let title = ui.add(title);
-                        title.widget_info(|| {
-                            egui::WidgetInfo::selected(egui::Role::Tab, true, active, tab.title())
-                        });
-                        let title = if tab.opened() {
-                            title.on_hover_text(tab.path())
-                        } else {
-                            title
-                        };
-                        if title.clicked() {
-                            self.active = index;
-                        }
-                        if theme::icon_button(ui, Icon::Close, "Close").clicked() {
-                            close = Some(index);
-                        }
-                    });
-            }
-            let add =
-                theme::icon_button(ui, Icon::Plus, "Open, create or clone another repository");
-            if add.clicked() {
-                self.add_tab();
-            }
-        });
-        if let Some(index) = close {
-            self.close(index);
-        }
-    }
-
     /// Closes the tab at `index`. A call it was running finishes on its own; nothing is left to
     /// show its result.
     pub fn close(&mut self, index: usize) {
@@ -149,29 +110,59 @@ impl LoreDesktop {
                 self.library.opened(&path);
             }
         }
-        // One repository needs no tabs: its own menu opens another.
-        if self.tabs.len() > 1 {
-            let frame = egui::Frame::new()
-                .fill(theme::BACKGROUND)
-                .inner_margin(egui::Margin::symmetric(10, 6));
-            egui::Panel::top("tabs")
-                .frame(frame)
-                .show(ui, |ui| self.tab_bar(ui));
+        let (before, rest) = self.tabs.split_at_mut(self.active);
+        let Some((tab, after)) = rest.split_first_mut() else {
+            return;
+        };
+        tab.show(ui, &mut self.library, [before, after]);
+        let wanted = tab.take_wanted();
+        let mut switched = wanted.is_some();
+        match wanted {
+            Some(Wanted::Home) => self.show_home(),
+            Some(Wanted::Repository(path)) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.path() == path) {
+                    self.active = index;
+                }
+            }
+            Some(Wanted::Close) => self.close(self.active),
+            None => {}
         }
-        if self.active != active && self.active < self.tabs.len() {
+        switched |= self.keep_one_per_path();
+        // Another instance may stand at the same index once one is closed or dropped.
+        if switched || self.active != active {
             self.tabs[self.active].focused(true);
-        }
-        let tab = &mut self.tabs[self.active];
-        tab.show(ui, &mut self.library);
-        if tab.take_wants_tab() {
-            self.add_tab();
         }
     }
 
-    /// Opens a tab on the home page, to pick, create or clone its repository.
-    fn add_tab(&mut self) {
-        self.tabs.push(Instance::new(String::new()));
-        self.active = self.tabs.len() - 1;
+    /// Shows the page of all the repositories, leaving the open ones as they are.
+    fn show_home(&mut self) {
+        self.active = self
+            .tabs
+            .iter()
+            .position(|tab| tab.path().is_empty())
+            .unwrap_or_else(|| {
+                self.tabs.push(Instance::new(String::new()));
+                self.tabs.len() - 1
+            });
+    }
+
+    /// Where the tab shown has just opened a repository open in another, shows that one in its
+    /// place, rather than the same repository twice. Returns whether it did.
+    pub fn keep_one_per_path(&mut self) -> bool {
+        let path = self.tabs[self.active].path();
+        let other = self.tabs.iter().enumerate().position(|(index, tab)| {
+            index != self.active && !path.is_empty() && same_path(tab.path(), path)
+        });
+        let Some(other) = other else {
+            return false;
+        };
+        self.tabs.remove(self.active);
+        self.active = if other > self.active {
+            other - 1
+        } else {
+            other
+        };
+        true
     }
 }
 

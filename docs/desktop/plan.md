@@ -23,8 +23,9 @@ This fork is for personal use: no upstream review, sign-off or LEP acceptance ga
 
 ## Phase 2 — Daily loop
 
-- [x] Open/close instances (tabs), remembered in per-user config: eframe's `persistence`
-      storage, saved on exit; the path given on the command line opens as the active tab.
+- [x] Open/close instances, remembered in per-user config: eframe's `persistence` storage, saved
+      on exit; the path given on the command line opens as the one shown. No tab strip: the
+      repository's menu switches between the open instances, and opening one already open shows it.
 - [x] Changes view: status (virtualised), stage/unstage, revert, commit with message. Rows select
       by click; Stage/Unstage take the selection or, with none, the whole instance; Revert asks
       first. A change that fails keeps the last status; after one that succeeds the status is read
@@ -93,11 +94,11 @@ million-row lists, and one native binary. In build order, foundations first:
       the one thing to know about it (a merge under way, its changes, or where it stands against
       its remote), read when the page opens and when the window gains focus. Creating, cloning and
       adding a remote open as dialogs.
-- [x] File browser: a tree with change icons, a dot on folders holding changes, a modified-only
-      filter; previews of text (with its changes inline), Markdown (rendered or code) and images;
-      type and size for other binaries. The Files view reads a folder from disk when it is first
-      opened, and again after each status read; deleted files and folders stay in the tree from the
-      status. A changed text file opens on its side-by-side diff, with a Changes / File switch.
+- [x] File browser: a tree with change marks, a checkbox on each folder holding changes, and a
+      switch between the changes and all files; previews of text (with its changes inline), Markdown (rendered or code) and images;
+      type and size for other binaries. The tree is on Home, under All files beside the changes; it
+      reads each open folder from disk after each status read, and deleted files and folders stay
+      in it from the status. A changed text file opens on its side-by-side diff, with a Changes / File switch.
       Text is read up to 1 MB and images up to 64 MB. Markdown is rendered line by line: headings,
       lists, quotes and code blocks, without inline emphasis, links or tables. Checked by hand
       against a local `loreserver`: modified, deleted, added and whole-folder changes marked, and
@@ -185,11 +186,10 @@ million-row lists, and one native binary. In build order, foundations first:
         the pages, the state against the remote, and Settings (edit view, sign in or out). The
         header holds the branch switcher, Search, Sync and Push with their counts, and a menu of
         Refresh, Scan and the forced changes. A merge under way shows as a strip under it.
-      - Home (`changes.rs`): the changed files as a list or in folders, the commit message with
-        Commit and Commit and push, and the latest commits with their graph. A file opens beside
-        the list, which gives way to its names alone.
-      - Files (`files.rs`): one folder of the working tree at a time, with each file's last commit,
-        who made it and its size. A file selected shows its preview, lock and last commits.
+      - Home (`changes.rs`): the changed files as a list or in folders, or all the files of the
+        working tree in their folders; the commit message with Commit (Ctrl+Enter) and Commit and
+        push; and the latest commits with their graph. A row shows its actions under the pointer.
+        A file opens beside the list, which gives way to its names alone.
       - History (`history.rs`): the commits of every branch in one graph, newest first. The client
         reads up to 500 commits of the current branch, and up to 200 of each of 40 others. A commit
         shows its files, Go to this version, New branch from here and Undo this commit. A count

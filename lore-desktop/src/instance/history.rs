@@ -197,8 +197,7 @@ impl Instance {
     /// The revision of this hash, from the history or from that of a file shown.
     #[lore_macro::test_pub]
     pub(super) fn revision(&self, revision: &str) -> Option<&RevisionRow> {
-        let files = [&self.file_history, &self.browsed_history];
-        let files = files.into_iter().flatten().map(|file| &file.model);
+        let files = self.file_history.iter().map(|file| &file.model);
         std::iter::once(&self.history)
             .chain(files)
             .find_map(|model| model.revisions.get(model.position(revision)?))
@@ -239,7 +238,7 @@ impl Instance {
     pub(super) fn graph_cell(&self, ui: &mut egui::Ui, listing: &Listing, at: usize, lane: f32) {
         let lanes = listing.lanes as f32;
         let lane = lane.min(GRAPH_WIDTH / lanes);
-        let size = egui::vec2(lane * lanes, ui.available_height());
+        let size = egui::vec2(graph_width(listing, lane), ui.available_height());
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let graph = &listing.graph[at];
         let row = |row: usize| &self.history.revisions[listing.rows[row]];
@@ -410,7 +409,8 @@ impl Instance {
             130.0
         };
         let selected = self.history.selected.as_deref() == Some(row.revision.as_str());
-        let (response, ()) = theme::row(ui, COMMIT_ROW, selected, title, |ui, _| {
+        let from = past_graph(graph, LANE, 8.0);
+        let (response, ()) = theme::row_from(ui, COMMIT_ROW, selected, title, from, |ui, _| {
             theme::from_right(
                 ui,
                 |ui| {
@@ -482,7 +482,8 @@ impl Instance {
         graph: Option<(&Listing, usize)>,
     ) -> bool {
         let title = self.title_of(&row.revision).unwrap_or_default();
-        let (response, ()) = theme::row(ui, TALL_ROW, false, &title, |ui, _| {
+        let from = past_graph(graph, NARROW_LANE, 6.0);
+        let (response, ()) = theme::row_from(ui, TALL_ROW, false, &title, from, |ui, _| {
             if let Some((listing, at)) = graph {
                 self.graph_cell(ui, listing, at, NARROW_LANE);
                 ui.add_space(6.0);
@@ -824,6 +825,20 @@ impl Instance {
         self.filter_history();
         self.view = View::History;
     }
+}
+
+/// How wide a graph of `listing` is drawn with lanes up to `lane` wide.
+fn graph_width(listing: &Listing, lane: f32) -> f32 {
+    let lanes = listing.lanes as f32;
+    lane.min(GRAPH_WIDTH / lanes) * lanes
+}
+
+/// Where the line under a row starts past its `graph`, drawn with lanes up to `lane` wide and
+/// `gap` before the text.
+fn past_graph(graph: Option<(&Listing, usize)>, lane: f32, gap: f32) -> Option<f32> {
+    Some(graph.map_or(0.0, |(listing, _)| {
+        theme::ROW_MARGIN + graph_width(listing, lane) + gap
+    }))
 }
 
 /// A filter that opens a menu: its icon, what it is set to, and a chevron.

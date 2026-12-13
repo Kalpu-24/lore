@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use lore::interface::LoreFileAction;
 use lore_base::test_util::TempDir;
-use lore_desktop::files::Browser;
 use lore_desktop::files::FileTree;
 use lore_desktop::files::IgnoreFile;
 use lore_desktop::files::Mark;
@@ -79,22 +78,6 @@ fn rows(tree: &FileTree) -> Vec<(usize, &str, &'static str)> {
         .collect()
 }
 
-/// The entries of the folder browsed as `(path, mark)`, with a dot for a folder that holds
-/// changes but is none itself.
-fn entries(browser: &Browser) -> Vec<(&str, &'static str)> {
-    browser
-        .entries
-        .iter()
-        .map(|entry| {
-            let mark = match letter(entry.mark) {
-                "" if entry.holds_changes => "●",
-                letter => letter,
-            };
-            (entry.path.as_str(), mark)
-        })
-        .collect()
-}
-
 fn changes() -> Vec<FileRow> {
     vec![
         change("a/one.txt", LoreFileAction::Keep, Section::Unstaged),
@@ -108,51 +91,76 @@ fn changes() -> Vec<FileRow> {
 }
 
 #[test]
-fn a_folder_lists_what_is_on_disk_and_the_changes_that_are_not() {
+fn all_files_list_what_is_on_disk_and_the_changes_that_are_not() {
     let dir = working_tree();
     let mut tree = FileTree::default();
     tree.open(dir.path().to_str().unwrap());
     tree.set_changes(&changes());
-    let mut browser = Browser::default();
-    browser.show(&tree, "");
-    // Folders come first, and `.lore` is left out.
+    tree.set_all(true);
+    // Folders come first, closed, and `.lore` is left out.
     assert_eq!(
-        entries(&browser),
-        [("a", "●"), ("b", ""), ("c", "●"), ("top.txt", "")]
+        rows(&tree),
+        [(0, "a", ""), (0, "b", ""), (0, "c", ""), (0, "top.txt", "")]
     );
-    assert_eq!(browser.entries[3].size, 4);
 
-    browser.show(&tree, "a");
+    tree.toggle("a");
     assert_eq!(
-        entries(&browser),
+        rows(&tree),
         [
-            ("a/old", "D"),
-            ("a/gone.txt", "D"),
-            ("a/one.txt", "M"),
-            ("a/two.txt", "")
+            (0, "a", ""),
+            (1, "old", "D"),
+            (1, "gone.txt", "D"),
+            (1, "one.txt", "M"),
+            (1, "two.txt", ""),
+            (0, "b", ""),
+            (0, "c", ""),
+            (0, "top.txt", "")
         ]
     );
-    assert!(browser.entries[0].folder);
-    assert_eq!(browser.entries[1].size, 0);
+    // Folded rows tick what they hold; one with no change under it has nothing to tick.
+    assert!(tree.staged("a").is_some());
+    assert!(tree.staged("b").is_none());
+    assert!(!tree.flat());
+
+    // The changes alone leave out what is unchanged.
+    tree.set_all(false);
+    assert_eq!(
+        rows(&tree),
+        [
+            (0, "gone.txt", "D"),
+            (0, "old", "D"),
+            (0, "x.txt", "D"),
+            (0, "one.txt", "M"),
+            (0, "d", "A"),
+            (0, "new.txt", "A")
+        ]
+    );
 }
 
 #[test]
-fn a_folder_browsed_is_read_again_and_gives_way_to_one_that_exists() {
+fn a_file_revealed_opens_its_folders_and_all_files_read_the_disk_again() {
     let dir = working_tree();
     let mut tree = FileTree::default();
     tree.open(dir.path().to_str().unwrap());
     std::fs::create_dir(dir.child("b/deep")).unwrap();
-    let mut browser = Browser::default();
-    browser.show(&tree, "b/deep");
     std::fs::write(dir.child("b/deep/later.txt"), b"text").unwrap();
-    assert!(browser.entries.is_empty());
-    browser.read(&tree);
-    assert_eq!(entries(&browser), [("b/deep/later.txt", "")]);
+    tree.reveal_file("b/deep/later.txt");
+    assert!(tree.all());
+    assert_eq!(
+        rows(&tree),
+        [
+            (0, "a", ""),
+            (0, "b", ""),
+            (1, "deep", ""),
+            (2, "later.txt", ""),
+            (1, "three.txt", ""),
+            (0, "top.txt", "")
+        ]
+    );
 
     std::fs::remove_dir_all(dir.child("b")).unwrap();
-    browser.read(&tree);
-    assert_eq!(browser.folder, "");
-    assert_eq!(entries(&browser), [("a", ""), ("top.txt", "")]);
+    tree.reread();
+    assert_eq!(rows(&tree), [(0, "a", ""), (0, "top.txt", "")]);
 }
 
 #[test]

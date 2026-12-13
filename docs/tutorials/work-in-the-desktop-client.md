@@ -20,8 +20,8 @@ refresh on its own when someone else pushes.
    target/release/lore-desktop ~/my-project
    ```
 
-   The repository's name is at the top left, over the pages: **Home**, **Files**, **History**,
-   **Branches** and **Locks**. Under them the client says whether the server can be reached:
+   The repository's name is at the top left, over the pages: **Home**, **History**, **Branches**
+   and **Locks**. Under them the client says whether the server can be reached:
    **Online**. The header shows the branch, `main`, with **Search**, **Sync** and **Push** beside
    it. **Home** lists the files that changed, with the message for the next commit under them and
    the branch's latest commits beside them.
@@ -35,12 +35,13 @@ refresh on its own when someone else pushes.
    Switch back to the client, which scans for changes when its window gains focus (if it kept
    focus, choose **Scan for changes** from the menu beside **Push**). `hello.txt` appears on
    **Home**, marked **Added**. Tick it. Say what you changed, such as `Add hello`, and press
-   **Commit**. The commit appears at the top of **Latest commits**, marked **Not pushed**, and the
-   header's button reads **Push 1**.
+   **Commit**, or Ctrl+Enter in the message field. The commit appears at the top of
+   **Latest commits**, marked **Not pushed**, and the header's button reads **Push 1**.
 
    > [!TIP]
    > The checkbox over the list ticks or clears every changed file at once. **Folders** shows the
-   > files in their folders, and **Filter** finds one by its name.
+   > files in their folders, and **Filter** finds one by its name. **All files** beside the count
+   > of changes lists every file of the working tree in its folders.
 
 3. **Push.** Press **Push 1**. The count goes once the server has the commit. **Commit and push**
    does both in one step.
@@ -122,7 +123,7 @@ second.txt
 
 Hover over **Online** at the bottom left. When the client couldn't subscribe to the server's
 notifications, it says why there. Each time you return to the window it reads everything again, and
-**Refresh** in the menu beside **Push** reads it at once.
+**Refresh** in the menu beside **Push**, or F5, reads it at once.
 
 ### A changed file isn't listed
 

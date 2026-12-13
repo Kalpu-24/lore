@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The models of the files shown: the changed files the last status call reported, the folders of
-//! the working tree marked with them, and a preview of one file.
+//! The models of the files shown: the changed files the last status call reported, alone or in
+//! the working tree's folders as they are on disk, and a preview of one file.
 
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::io::Read;
@@ -58,19 +57,19 @@ pub fn split_path(path: &str) -> (&str, &str) {
         .map_or((path, ""), |(folder, name)| (name, folder))
 }
 
-/// One row of the changed files as shown.
+/// One row of the files as shown.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TreeRow {
     /// The path from the working tree's root, with `/` between names.
     pub path: String,
     pub depth: usize,
-    /// A folder that holds changed files, rather than one itself.
     pub folder: bool,
     pub expanded: bool,
     pub mark: Option<Mark>,
 }
 
-/// The changed files of the working tree, in one list or in their folders.
+/// The changed files of the working tree, in one list or in their folders, or all its files in
+/// their folders.
 #[derive(Debug, Default)]
 pub struct FileTree {
     root: PathBuf,
@@ -83,6 +82,11 @@ pub struct FileTree {
     /// The folders closed; a folder not among them is open.
     closed: BTreeSet<String>,
     folders: bool,
+    /// Every file of the working tree is shown, as it is on disk, rather than only the changed
+    /// ones.
+    all: bool,
+    /// The folders open while every file is shown; the others are closed.
+    opened: BTreeSet<String>,
     /// What the names shown are searched for; empty shows them all.
     search: String,
     /// The rows shown, in order.
@@ -96,6 +100,7 @@ impl FileTree {
             *self = Self {
                 root: root.into(),
                 folders: self.folders,
+                all: self.all,
                 ..Self::default()
             };
         }
@@ -173,10 +178,46 @@ impl FileTree {
 
     /// Closes the folder at `path`, or opens it if it was closed.
     pub fn toggle(&mut self, path: &str) {
-        if !self.closed.remove(path) {
-            self.closed.insert(path.to_owned());
+        let set = if self.all {
+            &mut self.opened
+        } else {
+            &mut self.closed
+        };
+        if !set.remove(path) {
+            set.insert(path.to_owned());
         }
         self.rebuild();
+    }
+
+    /// Whether every file of the working tree is shown, rather than only the changed ones.
+    pub fn all(&self) -> bool {
+        self.all
+    }
+
+    /// Shows every file of the working tree when `all`, or the changed ones alone.
+    pub fn set_all(&mut self, all: bool) {
+        if self.all != all {
+            self.all = all;
+            self.rebuild();
+        }
+    }
+
+    /// Shows every file, with the folders that hold the one at `path` open.
+    pub fn reveal_file(&mut self, path: &str) {
+        self.all = true;
+        let mut rest = path;
+        while let Some((folder, _)) = rest.rsplit_once('/') {
+            self.opened.insert(folder.to_owned());
+            rest = folder;
+        }
+        self.rebuild();
+    }
+
+    /// Reads the open folders from disk again, while every file is shown.
+    pub fn reread(&mut self) {
+        if self.all {
+            self.rebuild();
+        }
     }
 
     /// Whether the files are shown in their folders, rather than in one list.
@@ -191,8 +232,11 @@ impl FileTree {
 
     /// Shows only the files whose names match `search`, in one list.
     pub fn set_search(&mut self, search: &str) {
-        self.search = search.trim().to_owned();
-        self.rebuild();
+        let search = search.trim();
+        if self.search != search {
+            self.search = search.to_owned();
+            self.rebuild();
+        }
     }
 
     /// The working tree's root.
@@ -212,7 +256,9 @@ impl FileTree {
     /// Lays out the rows shown.
     fn rebuild(&mut self) {
         let mut rows = Vec::new();
-        if self.flat() {
+        if self.all {
+            self.push_disk_rows("", 0, &mut rows);
+        } else if self.flat() {
             rows.extend(
                 self.marks
                     .iter()
@@ -246,7 +292,29 @@ impl FileTree {
 
     /// Whether the rows are one list, rather than a tree.
     pub fn flat(&self) -> bool {
-        !self.folders || !self.search.is_empty()
+        !self.all && (!self.folders || !self.search.is_empty())
+    }
+
+    /// Appends the rows of what `folder` holds on disk and the changes in it that are not there,
+    /// and of the open folders among them, depth first.
+    fn push_disk_rows(&self, folder: &str, depth: usize, rows: &mut Vec<TreeRow>) {
+        let mut entries: BTreeSet<Entry> = read_folder(&self.root, folder).collect();
+        entries.extend(self.changed.get(folder).into_iter().flatten().cloned());
+        for entry in entries {
+            let path = join(folder, &entry.name);
+            let expanded = !entry.is_file && self.opened.contains(&path);
+            rows.push(TreeRow {
+                depth,
+                folder: !entry.is_file,
+                expanded,
+                mark: self.marks.get(&path).copied(),
+                path,
+            });
+            if expanded {
+                let path = rows[rows.len() - 1].path.clone();
+                self.push_disk_rows(&path, depth + 1, rows);
+            }
+        }
     }
 
     /// Appends the rows of `folder`'s entries, and of the open folders among them, depth first.
@@ -274,64 +342,6 @@ fn join(folder: &str, name: &str) -> String {
     match folder {
         "" => name.to_owned(),
         folder => format!("{folder}/{name}"),
-    }
-}
-
-/// One file or folder of the folder shown.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FolderEntry {
-    /// The path from the working tree's root, with `/` between names.
-    pub path: String,
-    pub folder: bool,
-    /// The file's size on disk; 0 for a folder and for a file deleted from disk.
-    pub size: u64,
-    pub mark: Option<Mark>,
-    /// A folder that holds a changed file, at any depth.
-    pub holds_changes: bool,
-}
-
-/// One folder of the working tree as it is on disk, marked with the changes in it.
-#[derive(Debug, Default)]
-pub struct Browser {
-    /// The folder's path from the working tree's root; empty for the root.
-    pub folder: String,
-    /// Folders first, then by name.
-    pub entries: Vec<FolderEntry>,
-}
-
-impl Browser {
-    /// Shows `folder` of the working tree whose changes `tree` holds.
-    pub fn show(&mut self, tree: &FileTree, folder: &str) {
-        folder.clone_into(&mut self.folder);
-        self.read(tree);
-    }
-
-    /// Reads the folder shown from disk again. One that is gone gives way to the nearest folder
-    /// above it that is not.
-    pub fn read(&mut self, tree: &FileTree) {
-        while !self.folder.is_empty() && !tree.root.join(&self.folder).is_dir() {
-            let above = split_path(&self.folder).1.len();
-            self.folder.truncate(above);
-        }
-        let mut entries: BTreeMap<Entry, u64> = read_folder(&tree.root, &self.folder).collect();
-        for entry in tree.changed.get(&self.folder).into_iter().flatten() {
-            if !entries.contains_key(entry) {
-                entries.insert(entry.clone(), 0);
-            }
-        }
-        self.entries = entries
-            .into_iter()
-            .map(|(entry, size)| {
-                let path = join(&self.folder, &entry.name);
-                FolderEntry {
-                    folder: !entry.is_file,
-                    size,
-                    mark: tree.mark(&path),
-                    holds_changes: tree.changed.contains_key(&path),
-                    path,
-                }
-            })
-            .collect();
     }
 }
 
@@ -384,12 +394,11 @@ fn add_change(changed: &mut HashMap<String, BTreeSet<Entry>>, path: &str, folder
     }
 }
 
-/// The entries of `folder`, from the working tree's `root`, with the sizes of files, leaving out
-/// Lore's own data. A folder that can't be read has none, and names that aren't UTF-8 are left
-/// out.
-// ponytail: reads on the UI thread when a folder is opened; move to a thread if folders of
-// hundreds of thousands of files or slow network drives stall the window.
-fn read_folder(root: &Path, folder: &str) -> impl Iterator<Item = (Entry, u64)> {
+/// The entries of `folder`, from the working tree's `root`, leaving out Lore's own data. A folder
+/// that can't be read has none, and names that aren't UTF-8 are left out.
+// ponytail: reads the open folders on the UI thread at each status; move to a thread if folders
+// of hundreds of thousands of files or slow network drives stall the window.
+fn read_folder(root: &Path, folder: &str) -> impl Iterator<Item = Entry> {
     let dir = std::fs::read_dir(root.join(folder)).into_iter().flatten();
     let at_root = folder.is_empty();
     dir.flatten().filter_map(move |item| {
@@ -398,12 +407,7 @@ fn read_folder(root: &Path, folder: &str) -> impl Iterator<Item = (Entry, u64)> 
             return None;
         }
         let is_file = !item.file_type().ok()?.is_dir();
-        let size = if is_file {
-            item.metadata().map_or(0, |metadata| metadata.len())
-        } else {
-            0
-        };
-        Some((Entry { is_file, name }, size))
+        Some(Entry { is_file, name })
     })
 }
 
@@ -436,7 +440,7 @@ pub fn find_files(root: &Path, search: &str, wanted: &Weak<()>) -> Vec<String> {
         if wanted.strong_count() == 0 {
             break;
         }
-        for (entry, _) in read_folder(root, &folder) {
+        for entry in read_folder(root, &folder) {
             let path = join(&folder, &entry.name);
             if !entry.is_file {
                 folders.push(path);

@@ -9,6 +9,7 @@ use super::Instance;
 use super::MERGING;
 use super::NO_REMOTE;
 use super::View;
+use super::Wanted;
 use super::branches::NewBranch;
 use super::finder::Finder;
 use super::finder::Purpose;
@@ -18,9 +19,12 @@ use super::parts::heading;
 use super::parts::notice;
 use super::parts::page;
 use crate::history::Count;
+use crate::home::HomeAction;
 use crate::home::remote_state;
 use crate::icon::Icon;
 use crate::library::Library;
+use crate::library::folder_name;
+use crate::library::same_path;
 use crate::notify::Live;
 use crate::status::RemoteState;
 use crate::status::Section;
@@ -32,6 +36,13 @@ use crate::worker::Change;
 /// The height of the bar over the pages, and of a strip below it.
 const HEAD: f32 = 64.0;
 const STRIP: f32 = 56.0;
+
+/// Opens Search from any page.
+const SEARCH_KEY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P);
+/// Reads the instance again.
+const REFRESH_KEY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::F5);
 
 /// The change that brings the working tree to the latest revision of `branch`.
 pub fn switch_to(branch: &str) -> Change {
@@ -52,8 +63,9 @@ fn standing(status: &StatusModel) -> Option<(Icon, &'static str, egui::Color32)>
 }
 
 impl Instance {
-    /// Draws the tab into `ui`.
-    pub fn show(&mut self, ui: &mut egui::Ui, library: &mut Library) {
+    /// Draws the instance into `ui`, with the window's other instances, those shown before it
+    /// and those after, for its menu to switch to.
+    pub fn show(&mut self, ui: &mut egui::Ui, library: &mut Library, others: [&[Instance]; 2]) {
         if !self.opened {
             let busy = self.status.is_running().then(|| {
                 let note = self.status.note.as_ref();
@@ -63,22 +75,27 @@ impl Instance {
             egui::CentralPanel::default().show(ui, |ui| {
                 action = self.home.show(ui, library, busy.as_deref());
             });
-            if let Some(action) = action {
+            // A repository open already is shown as it is, rather than read again here.
+            let open = |path: &str| {
+                let mut tabs = others.iter().flat_map(|tabs| tabs.iter());
+                tabs.find(|tab| !tab.path().is_empty() && same_path(tab.path(), path))
+            };
+            let shown = match &action {
+                Some(HomeAction::Open(path)) => open(path),
+                _ => None,
+            };
+            if let Some(tab) = shown {
+                self.wanted = Some(Wanted::Repository(tab.path().to_owned()));
+            } else if let Some(action) = action {
                 self.act(ui.ctx(), action);
             }
             return;
         }
-        let mut leave = false;
         egui::Panel::left("nav")
             .resizable(false)
             .exact_size(theme::NAV_WIDTH)
             .frame(page(egui::Margin::symmetric(14, 0)))
-            .show(ui, |ui| leave = self.nav(ui));
-        if leave {
-            self.hold(String::new());
-            self.home.reread();
-            return;
-        }
+            .show(ui, |ui| self.nav(ui, others));
         egui::Panel::top("head")
             .exact_size(HEAD)
             .frame(page(egui::Margin::symmetric(PAGE_MARGIN, 0)))
@@ -86,7 +103,6 @@ impl Instance {
         self.strips(ui);
         match self.view {
             View::Home => self.home_page(ui),
-            View::Files => self.files_page(ui),
             View::History => self.history_page(ui),
             View::Branches => self.branches_page(ui),
             View::Locks => self.locks_page(ui),
@@ -142,9 +158,9 @@ impl Instance {
         }
     }
 
-    /// The column beside the pages: the repository, the pages, and below them how it stands
-    /// against its remote. Returns whether to go back to the repositories.
-    fn nav(&mut self, ui: &mut egui::Ui) -> bool {
+    /// The column beside the pages: the repository with the others `open` to switch to, the
+    /// pages, and below them how it stands against its remote.
+    fn nav(&mut self, ui: &mut egui::Ui, others: [&[Instance]; 2]) {
         let below = egui::Margin {
             top: 8,
             bottom: 18,
@@ -161,12 +177,11 @@ impl Instance {
             });
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.add_space(12.0);
-        let leave = self.repository_menu(ui);
+        self.repository_menu(ui, others);
         ui.add_space(20.0);
         let conflicts = self.status.files(Section::Unmerged).len();
         for (view, icon, label) in [
             (View::Home, Icon::Home, "Home"),
-            (View::Files, Icon::Folder, "Files"),
             (View::History, Icon::History, "History"),
             (View::Branches, Icon::Branch, "Branches"),
             (View::Locks, Icon::Lock, "Locks"),
@@ -184,7 +199,6 @@ impl Instance {
                 self.go(ui.ctx(), view);
             }
         }
-        leave
     }
 
     /// Shows the page `view`, or its start where it is shown already.
@@ -194,18 +208,20 @@ impl Instance {
         }
         self.view = view;
         match view {
-            View::Home => self.reread_open(ctx),
-            View::Files => self.browser.read(&self.tree),
+            View::Home => {
+                self.tree.reread();
+                self.reread_open(ctx);
+            }
             View::Conflicts => self.open_next_conflict(),
             View::History | View::Branches | View::Locks => {}
         }
     }
 
-    /// The repository's name, over a menu of what to do with the repository itself. Returns
-    /// whether to go back to the others.
-    fn repository_menu(&mut self, ui: &mut egui::Ui) -> bool {
+    /// The repository's name, over a menu of the repositories `open` to switch to and of what to
+    /// do with this one.
+    fn repository_menu(&mut self, ui: &mut egui::Ui, others: [&[Instance]; 2]) {
         let name = self.title();
-        let (button, ()) = theme::row(ui, 40.0, false, &name, |ui, _| {
+        let (button, ()) = theme::row_from(ui, 40.0, false, &name, None, |ui, _| {
             ui.add_space(3.0);
             Icon::Box.show(ui, 18.0, theme::TEXT_SOFT);
             ui.add_space(3.0);
@@ -220,15 +236,26 @@ impl Instance {
             );
         });
         let button = button.on_hover_text(self.path());
-        let mut leave = false;
         egui::Popup::menu(&button).show(|ui| {
-            // A change left running would report to no one, and another could start beside it.
-            let all = egui::Button::new((Icon::Home.atom(), "All repositories"));
-            let all = ui.add_enabled(self.idle(), all);
-            leave = all.on_disabled_hover_text("Working…").clicked();
-            let another = ui.button((Icon::Plus.atom(), "Open another in a new tab"));
-            self.wants_tab |= another.clicked();
+            let [before, after] = others;
+            let paths = before.iter().map(|tab| (tab.path(), false));
+            let paths = paths
+                .chain(std::iter::once((self.path(), true)))
+                .chain(after.iter().map(|tab| (tab.path(), false)));
+            let mut wanted = None;
+            for (path, here) in paths.filter(|(path, _)| !path.is_empty()) {
+                let item = egui::Button::selectable(here, (Icon::Box.atom(), folder_name(path)));
+                if ui.add(item).on_hover_text(path).clicked() && !here {
+                    wanted = Some(Wanted::Repository(path.to_owned()));
+                }
+            }
+            if wanted.is_some() {
+                self.wanted = wanted;
+            }
             ui.separator();
+            if ui.button((Icon::Home.atom(), "All repositories")).clicked() {
+                self.wanted = Some(Wanted::Home);
+            }
             if ui.button((Icon::FolderOut.atom(), REVEAL)).clicked() {
                 let path = std::path::PathBuf::from(self.path());
                 self.reveal(&path);
@@ -236,8 +263,18 @@ impl Instance {
             if ui.button((Icon::Copy.atom(), "Copy path")).clicked() {
                 ui.copy_text(self.path().to_owned());
             }
+            ui.separator();
+            // A change left running would report to no one, and another could start beside it
+            // once the repository opens again.
+            let close = egui::Button::new((Icon::Close.atom(), "Close repository"));
+            let close = ui
+                .add_enabled(self.idle(), close)
+                .on_hover_text("Its files stay on disk, and it stays among All repositories")
+                .on_disabled_hover_text("Working…");
+            if close.clicked() {
+                self.wanted = Some(Wanted::Close);
+            }
         });
-        leave
     }
 
     /// How the instance stands against its remote, or the running call's progress.
@@ -355,10 +392,22 @@ impl Instance {
                     change = Some(Change::Sync(String::new()));
                 }
             });
-            let search = theme::action_or_icon(ui, Icon::Search, "Search", compact)
-                .on_hover_text("Find a file, a branch or a commit");
-            if search.clicked() {
+            // A dialog over the page takes the keys.
+            let free = ui.memory(|memory| memory.top_modal_layer().is_none());
+            let (find, reload) = ui.input_mut(|input| {
+                let find = free && input.consume_shortcut(&SEARCH_KEY);
+                (find, free && input.consume_shortcut(&REFRESH_KEY))
+            });
+            let search =
+                theme::action_or_icon(ui, Icon::Search, "Search", compact).on_hover_ui(|ui| {
+                    let keys = ui.ctx().format_shortcut(&SEARCH_KEY);
+                    ui.label(format!("Find a file, a branch or a commit ({keys})"));
+                });
+            if search.clicked() || find {
                 self.finder = Some(Finder::new(Purpose::Anything));
+            }
+            if reload && idle {
+                self.refresh(ui.ctx());
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 self.branch_menu(ui);
@@ -372,8 +421,10 @@ impl Instance {
     /// Reading the instance again, and the forced changes.
     fn more_menu(&mut self, ui: &mut egui::Ui) {
         let idle = self.idle();
+        let refresh =
+            egui::Button::new("Refresh").shortcut_text(ui.ctx().format_shortcut(&REFRESH_KEY));
         if ui
-            .add_enabled(idle, egui::Button::new("Refresh"))
+            .add_enabled(idle, refresh)
             .on_hover_text("Read the files, the history, the branches and the locks again")
             .clicked()
         {

@@ -13,6 +13,8 @@ use super::Instance;
 use super::NO_REMOTE;
 use super::SYNCING;
 use super::View;
+use super::finder::Finder;
+use super::finder::Purpose;
 use super::parts::ANYONE;
 use super::parts::CONTEXT;
 use super::parts::FILE_ROW;
@@ -52,6 +54,12 @@ use crate::worker::Change;
 
 /// How far a row of the tree is in from the folder that holds it.
 const INDENT: f32 = 18.0;
+/// How wide the chevron of a folder in the tree is.
+const CHEVRON: f32 = 12.0;
+
+/// Commits the ticked files from the message field.
+const COMMIT_KEY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
 
 /// What the user asked to do with a file or folder of the working tree.
 #[derive(Clone, Copy)]
@@ -97,7 +105,7 @@ impl Instance {
         }
     }
 
-    /// The changed files over the next commit.
+    /// The changed files or all of them, over the next commit.
     fn changes(&mut self, ui: &mut egui::Ui, compact: bool) {
         egui::Panel::bottom("commit")
             .frame(page(egui::Margin::symmetric(24, 20)))
@@ -115,14 +123,16 @@ impl Instance {
             });
     }
 
-    /// The bar over the changed files: ticking them all, how many there are, and how they are
-    /// listed.
+    /// The bar over the files: ticking every changed one, whether all files are listed or the
+    /// changed ones and how many there are, and how they are listed.
     fn changes_bar(&mut self, ui: &mut egui::Ui, compact: bool) {
         let staged = self.status.files(Section::Staged).len();
         let unstaged = self.status.files(Section::Unstaged).len();
         let changed = self.status.changed();
         let idle = self.idle();
+        let all = self.tree.all();
         let mut change = None;
+        let mut show_all = None;
         bar(ui, |ui| {
             ui.add_enabled_ui(idle && staged > 0, |ui| {
                 let revert = theme::action_or_icon(ui, Icon::Undo, "Revert", compact)
@@ -133,16 +143,24 @@ impl Instance {
                     self.pending_confirm = Some(self.revert(paths));
                 }
             });
-            let (icon, label) = if self.tree.folders() {
-                (Icon::Sort, "One list")
+            if all {
+                let find = theme::action_or_icon(ui, Icon::Search, "Find a file", compact)
+                    .on_hover_text("Find a file anywhere in the working tree");
+                if find.clicked() {
+                    self.finder = Some(Finder::new(Purpose::File));
+                }
             } else {
-                (Icon::Folder, "Folders")
-            };
-            if theme::action_or_icon(ui, icon, label, compact).clicked() {
-                self.tree.set_folders(!self.tree.folders());
-            }
-            if filter_button(ui, &mut self.tree_filter, "Filter", compact) {
-                self.tree.set_search("");
+                let (icon, label) = if self.tree.folders() {
+                    (Icon::Sort, "One list")
+                } else {
+                    (Icon::Folder, "Folders")
+                };
+                if theme::action_or_icon(ui, icon, label, compact).clicked() {
+                    self.tree.set_folders(!self.tree.folders());
+                }
+                if filter_button(ui, &mut self.tree_filter, "Filter", compact) {
+                    self.tree.set_search("");
+                }
             }
             title(ui, |ui| {
                 let ticked = match staged {
@@ -163,23 +181,57 @@ impl Instance {
                         });
                     }
                 });
-                ui.add_space(6.0);
-                heading(ui, words::count(changed, "change"));
-                if staged > 0 {
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let changes = if compact {
+                    changed.to_string()
+                } else {
+                    words::count(changed, "change")
+                };
+                for (shows_all, label) in [(false, changes), (true, "All files".to_owned())] {
+                    let label = theme::semibold(label, 13.5);
+                    let button = egui::Button::selectable(all == shows_all, label);
+                    let hover = if shows_all {
+                        "Every file of the working tree, in its folders"
+                    } else {
+                        "The files changed since the last commit"
+                    };
+                    if ui.add(button).on_hover_text(hover).clicked() && all != shows_all {
+                        show_all = Some(shows_all);
+                    }
+                }
+                if staged > 0 && !compact {
+                    ui.add_space(8.0);
                     theme::line(ui, format!("{staged} selected"), theme::TEXT_SOFT);
                 }
             });
         });
+        if let Some(all) = show_all {
+            self.tree_filter = None;
+            self.tree.set_search("");
+            self.tree.set_all(all);
+        }
         if let Some(change) = change {
             self.run(ui.ctx(), false, change);
         }
     }
 
-    /// The changed files, in one list or in their folders.
+    /// Shows the file at `path` open on the Home page, among all the files in their folders.
+    #[lore_macro::test_pub]
+    pub(super) fn show_file(&mut self, ctx: &egui::Context, path: &str) {
+        self.tree_filter = None;
+        self.tree.set_search("");
+        self.tree.reveal_file(path);
+        self.open_changed(ctx, path);
+    }
+
+    /// The changed files in one list or in their folders, or all the files in their folders.
     fn changed_files(&mut self, ui: &mut egui::Ui, compact: bool) {
         let rows = &self.tree.rows;
         if rows.is_empty() {
-            if self.status.changed() > 0 {
+            if self.tree.all() {
+                empty_list(ui, "The working tree holds no files");
+            } else if self.status.changed() > 0 {
                 empty_list(ui, "No changed file has that name");
             } else if self.status.revision.is_some() {
                 empty_list(ui, "Nothing has changed since the last commit");
@@ -207,7 +259,7 @@ impl Instance {
         }
     }
 
-    /// One row of the changed files. Returns what the user asked to do with it.
+    /// One row of the files shown. Returns what the user asked to do with it.
     fn changed_file(&self, ui: &mut egui::Ui, row: &TreeRow, compact: bool) -> Option<FileAction> {
         let idle = self.idle();
         let staged = self.tree.staged(&row.path);
@@ -215,17 +267,20 @@ impl Instance {
         let lock = self.lock_on(&row.path);
         let others = lock.is_some_and(|lock| !self.holds(lock));
         let selected = !row.folder && self.open.as_ref().is_some_and(|file| file.path == row.path);
+        let tree = !self.tree.flat();
         let mut asked = None;
         let (response, ()) = theme::row(ui, FILE_ROW, selected, &row.path, |ui, over| {
-            if !self.tree.flat() {
-                ui.add_space(row.depth as f32 * INDENT);
-            }
             // A conflict is not committed until it is settled.
             ui.add_enabled_ui(idle && !conflict, |ui| {
                 let ticked = match staged {
                     Some(Staged::All) => Some(!conflict),
                     Some(Staged::Partly) => None,
-                    Some(Staged::No) | None => Some(false),
+                    Some(Staged::No) => Some(false),
+                    // Nothing at or under it changed, so there is nothing to commit.
+                    None => {
+                        ui.add_space(theme::CHECKBOX);
+                        return;
+                    }
                 };
                 let tick = theme::checkbox(ui, ticked, &format!("Tick {}", row.path))
                     .on_hover_text("Tick to commit its changes")
@@ -239,6 +294,9 @@ impl Instance {
                 }
             });
             ui.add_space(4.0);
+            if tree {
+                indent_guides(ui, row.depth);
+            }
             theme::from_right(
                 ui,
                 |ui| {
@@ -249,8 +307,21 @@ impl Instance {
                     }
                     if over && idle && !row.folder {
                         ui.spacing_mut().item_spacing.x = 2.0;
+                        if theme::icon_button(ui, Icon::FolderOut, REVEAL).clicked() {
+                            asked = Some(FileAction::Reveal);
+                        }
+                        let added = row
+                            .mark
+                            .is_some_and(|mark| mark.action == LoreFileAction::Add);
+                        if !added && theme::icon_button(ui, Icon::History, "File history").clicked()
+                        {
+                            asked = Some(FileAction::History);
+                        }
                         asked = asked.or(self.lock_button(ui, lock));
-                        if !conflict && theme::icon_button(ui, Icon::Undo, "Revert…").clicked() {
+                        if staged.is_some()
+                            && !conflict
+                            && theme::icon_button(ui, Icon::Undo, "Revert…").clicked()
+                        {
                             asked = Some(FileAction::Revert);
                         }
                     } else if let Some(lock) = lock {
@@ -258,13 +329,24 @@ impl Instance {
                     }
                 },
                 |ui| {
-                    if row.folder && !self.tree.flat() {
-                        let chevron = if row.expanded {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
+                    if tree {
+                        // Files leave the chevron's room, for their names to line up with the
+                        // folders' beside them.
+                        let chevron = match (row.folder, row.expanded) {
+                            (false, _) => None,
+                            (true, true) => Some(Icon::ChevronDown),
+                            (true, false) => Some(Icon::ChevronRight),
                         };
-                        chevron.show(ui, 12.0, theme::TEXT_WEAK);
+                        match chevron {
+                            Some(chevron) => chevron.show(ui, CHEVRON, theme::TEXT_WEAK),
+                            None => {
+                                ui.allocate_exact_size(
+                                    egui::Vec2::splat(CHEVRON),
+                                    egui::Sense::hover(),
+                                )
+                                .1
+                            }
+                        };
                     }
                     let colour = if others {
                         theme::TEXT_SOFT
@@ -509,30 +591,24 @@ impl Instance {
         self.open = Some(file);
     }
 
-    /// Reads the files open on the Home and the Files page again. One that is changed no more
-    /// closes on the Home page.
+    /// Reads the file open on the Home page again. One that is changed no more closes, unless
+    /// all the files are shown and it is still on disk.
+    #[lore_macro::test_pub]
     pub(super) fn reread_open(&mut self, ctx: &egui::Context) {
-        if let Some(file) = self.open.as_ref().map(|file| file.path.clone()) {
-            match self.tree.mark(&file) {
-                Some(mark) if !mark.conflict => {
-                    let view = self.view;
-                    if view == View::Home {
-                        self.open_changed(ctx, &file);
-                    }
-                }
-                _ => {
-                    self.open = None;
-                    if matches!(self.diff, Some((View::Home, _))) {
-                        self.close_diff();
-                    }
-                }
+        let Some(file) = self.open.as_ref().map(|file| file.path.clone()) else {
+            return;
+        };
+        let kept = match self.tree.mark(&file) {
+            Some(mark) => !mark.conflict,
+            None => self.tree.all() && self.tree.disk_path(&file).is_file(),
+        };
+        if !kept {
+            self.open = None;
+            if matches!(self.diff, Some((View::Home, _))) {
+                self.close_diff();
             }
-        }
-        if self.view == View::Files
-            && let Some(file) = self.browsed.take()
-        {
-            let path = file.path.clone();
-            self.browsed = Some(self.read_open(ctx, Some(file), &path));
+        } else if self.view == View::Home {
+            self.open_changed(ctx, &file);
         }
     }
 
@@ -543,6 +619,7 @@ impl Instance {
         };
         let path = file.path.clone();
         let idle = self.idle();
+        let changed = self.tree.mark(&path).is_some();
         let lock = self.lock_on(&path);
         let diff = self.shown_diff();
         let mut asked = None;
@@ -556,11 +633,13 @@ impl Instance {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().interact_size.y = 32.0;
                     close = theme::icon_button(ui, Icon::Close, "Close").clicked();
-                    ui.add_enabled_ui(idle, |ui| {
-                        if theme::action_or_icon(ui, Icon::Undo, "Revert", compact).clicked() {
-                            asked = Some(FileAction::Revert);
-                        }
-                    });
+                    if changed {
+                        ui.add_enabled_ui(idle, |ui| {
+                            if theme::action_or_icon(ui, Icon::Undo, "Revert", compact).clicked() {
+                                asked = Some(FileAction::Revert);
+                            }
+                        });
+                    }
                     let holds = lock.is_some_and(|lock| self.holds(lock));
                     let (icon, label, action) = if holds {
                         (Icon::Unlock, "Unlock", FileAction::Unlock)
@@ -616,13 +695,17 @@ impl Instance {
 
     /// The message of the next commit, and committing the ticked files with it.
     fn commit_box(&mut self, ui: &mut egui::Ui, compact: bool) {
-        ui.add(
+        let field = ui.add(
             egui::TextEdit::multiline(&mut self.commit_message)
                 .hint_text("What did you change?")
                 .margin(egui::Margin::symmetric(12, 10))
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
         );
+        // A dialog over the page takes the keys, though the field keeps its focus under it.
+        let free = ui.memory(|memory| memory.top_modal_layer().is_none());
+        let shortcut =
+            field.has_focus() && free && ui.input_mut(|input| input.consume_shortcut(&COMMIT_KEY));
         ui.add_space(6.0);
         let staged = self.status.files(Section::Staged).len();
         let conflicts = !self.status.files(Section::Unmerged).is_empty();
@@ -654,8 +737,11 @@ impl Instance {
             let label = theme::semibold("Commit", 13.5);
             let button = egui::vec2(98.0, 32.0);
             let commit = theme::primary(ui, (Icon::Check.atom(), label), ready, button)
+                .on_hover_ui(|ui| {
+                    ui.label(ui.ctx().format_shortcut(&COMMIT_KEY));
+                })
                 .on_disabled_hover_text(hint);
-            if commit.clicked() {
+            if commit.clicked() || (shortcut && ready) {
                 change = Some(Change::Commit(message.clone()));
             }
             ui.add_space(6.0);
@@ -726,6 +812,19 @@ impl Instance {
             self.show_revision(ui.ctx(), &revision);
         }
     }
+}
+
+/// The room a row of the tree `depth` folders down leaves before its name, with a faint line
+/// under the chevron of each folder that holds it, so the lines join from row to row.
+fn indent_guides(ui: &mut egui::Ui, depth: usize) {
+    let left = ui.cursor().left();
+    let rows = ui.max_rect().y_range();
+    let stroke = egui::Stroke::new(1.0, theme::BORDER);
+    for level in 0..depth {
+        let x = left + level as f32 * INDENT + CHEVRON / 2.0;
+        ui.painter().vline(x, rows, stroke);
+    }
+    ui.add_space(depth as f32 * INDENT);
 }
 
 /// The button that shows a Markdown `preview` as its source, or as formatted text.
