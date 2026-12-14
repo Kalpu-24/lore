@@ -21,8 +21,8 @@ refresh on its own when someone else pushes.
    ```
 
    The repository's name is at the top left, over the pages: **Home**, **History**, **Branches**
-   and **Locks**. Under them the client says whether the server can be reached:
-   **Online**. The header shows the branch, `main`, with **Search**, **Sync** and **Push** beside
+   and **Locks**. Under them the client says how the working tree stands against the server:
+   **Synced**. The header shows the branch, `main`, with **Search**, **Sync** and **Push** beside
    it. **Home** lists the files that changed, with the message for the next commit under them and
    the branch's latest commits beside them.
 
@@ -35,16 +35,19 @@ refresh on its own when someone else pushes.
    Switch back to the client, which scans for changes when its window gains focus (if it kept
    focus, choose **Scan for changes** from the menu beside **Push**). `hello.txt` appears on
    **Home**, marked **Added**. Tick it. Say what you changed, such as `Add hello`, and press
-   **Commit**, or Ctrl+Enter in the message field. The commit appears at the top of
-   **Latest commits**, marked **Not pushed**, and the header's button reads **Push 1**.
+   **Commit**, or Ctrl+Enter in the message field (Cmd+Enter on macOS). The commit appears at the
+   top of **Latest commits**, and the client pushes it on its own: it is marked **Not pushed**
+   only until the server has it.
 
    > [!TIP]
    > The checkbox over the list ticks or clears every changed file at once. **Folders** shows the
    > files in their folders, and **Filter** finds one by its name. **All files** beside the count
    > of changes lists every file of the working tree in its folders.
 
-3. **Push.** Press **Push 1**. The count goes once the server has the commit. **Commit and push**
-   does both in one step.
+3. **Push by hand.** Open **Settings** at the bottom left and clear **Sync automatically**; the
+   status reads **Sync paused**. Commit another change as in step 2: it stays **Not pushed**, and
+   the header's button reads **Push 1**. Press it, and the count goes once the server has the
+   commit. Tick **Sync automatically** again for the steps that follow.
 
 4. **Read the history and a diff.** Change the file again:
 
@@ -60,7 +63,8 @@ refresh on its own when someone else pushes.
    see what the commit changed in it.
 
 5. **Branch and merge with a conflict.** Press **Branches**, then **New branch**. Name it `feature`
-   and press **Create**. The client switches to the new branch. Change the file:
+   and press **Create**. The client switches to the new branch, and publishes it to the server
+   on its own, as it does each commit. Change the file:
 
    ```bash
    echo "Hello from feature" > ~/my-project/hello.txt
@@ -92,8 +96,8 @@ refresh on its own when someone else pushes.
    lock appears in the list, with its branch, its age and who holds it. Tick it and press **Unlock 1
    selected** to release it.
 
-7. **Watch the client refresh itself.** Press **Push**, so the server has all your commits. Then
-   clone the repository into a second working tree from a terminal, and commit and push from it:
+7. **Watch the client sync itself.** Clone the repository into a second working tree from a
+   terminal, and commit and push from it:
 
    ```bash
    cd ~
@@ -105,8 +109,9 @@ refresh on its own when someone else pushes.
    lore push
    ```
 
-   Without your doing anything, the header's button changes to **Sync 1**. Press it to bring
-   `second.txt` into `~/my-project`.
+   Without your doing anything, `second.txt` arrives in `~/my-project` and **Add second** tops
+   **Latest commits**. The client takes the server's commits on its own while no file is ticked
+   for the next commit.
 
 ## Verify
 
@@ -121,9 +126,22 @@ second.txt
 
 ### The client doesn't refresh on its own
 
-Hover over **Online** at the bottom left. When the client couldn't subscribe to the server's
-notifications, it says why there. Each time you return to the window it reads everything again, and
+Hover over the status at the bottom left, such as **Synced**. When the client couldn't subscribe
+to the server's notifications, it says why there. Each time you return to the window it reads everything again, and
 **Refresh** in the menu beside **Push**, or F5, reads it at once.
+
+### The status reads Sync waiting
+
+Something local stands in the way of the automatic sync. Hover over **Sync waiting** for the
+reason, and the way past it:
+
+- Files are ticked for the next commit. Untick them, and it syncs on its own.
+- Your commits and the server's both moved, which a commit while files were ticked also leads to.
+  Press **Sync** to merge them.
+- A file you changed is one the server's commits change too. Commit it, then press **Sync**.
+- The working tree is at an older version you went to. Press **Sync** to return to the latest.
+- A push or sync failed, as when the server was away. It tries again when you return to the
+  window.
 
 ### A changed file isn't listed
 

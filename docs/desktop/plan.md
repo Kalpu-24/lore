@@ -60,12 +60,20 @@ This fork is for personal use: no upstream review, sign-off or LEP acceptance ga
       holder, since), locks a typed path and releases the selected locks; Changes locks the
       selected files. Release names no owner, so the remote refuses locks the user doesn't hold.
       Checked by hand against a local `loreserver`.
-- [x] Live updates through `lore::notification`; refresh-on-focus fallback. Each tab subscribes
-      once its status is read; a push, branch change or lock marks it stale, and it reads its
-      views again when its own call is done. Without notifications it refreshes when the window
-      gains focus, and every tab shows when it was last updated. The library keeps one
-      subscription per repository, so two tabs on the same repository share one. Checked by hand
+- [x] Live updates through `lore::notification`; refresh-on-focus fallback. Each open instance
+      subscribes once its status is read; a push, branch change or lock marks it stale, and it
+      reads its views again when its own call is done. Without notifications it refreshes when the
+      window gains focus, and each instance shows when it was last updated. Checked by hand
       against a local `loreserver`: a clone's push, lock and unlock each arrived.
+- [x] Automatic sync, on for each repository unless paused in Settings. When idle, an instance
+      pushes commits the remote lacks, a branch it doesn't have included, and syncs the remote's
+      commits while nothing is ticked and the working tree is at the latest revision. A merge,
+      when both moved, and a sync the library refuses wait for the user, with the reason beside
+      Sync waiting, as does anything while a dialog is open. The same standing isn't tried twice;
+      a failed push or sync is tried again at a focus. There is no upload of uncommitted work:
+      the library has nothing to keep it in. Checked by hand against a local `loreserver`: three
+      commits pushed on opening, a commit pushed after a scan, a clone's pushes synced in, a sync
+      over a modified file waited, and Sync paused held.
 
 ## Phase 5 — Ship
 
@@ -85,8 +93,8 @@ million-row lists, and one native binary. In build order, foundations first:
 
 - [x] Repositories home: the repositories you've opened, create a local-only repository, add an
       existing one, named remotes with their repositories listed, and clone (server, repository,
-      location, view, start from). An empty tab is the home page; the repositories opened before
-      and the remotes are kept with the open tabs. Start from takes a branch name or a revision.
+      location, view, start from). All repositories shows the home page; the repositories opened
+      before, the remotes and the open ones are kept. Start from takes a branch name or a revision.
       A failed list offers Sign in. No Cancel clone: the library can't cancel a call. Checked by
       hand against a local `loreserver`: create local and commit, list a server, clone a branch.
       The page is a greeting, a search field with a sort menu, and one list under two tabs, the
@@ -95,10 +103,11 @@ million-row lists, and one native binary. In build order, foundations first:
       its remote), read when the page opens and when the window gains focus. Creating, cloning and
       adding a remote open as dialogs.
 - [x] File browser: a tree with change marks, a checkbox on each folder holding changes, and a
-      switch between the changes and all files; previews of text (with its changes inline), Markdown (rendered or code) and images;
-      type and size for other binaries. The tree is on Home, under All files beside the changes; it
-      reads each open folder from disk after each status read, and deleted files and folders stay
-      in it from the status. A changed text file opens on its side-by-side diff, with a Changes / File switch.
+      switch between the changes and all files; previews of text (with its changes inline),
+      Markdown (rendered or code) and images; type and size for other binaries. The tree is on
+      Home, under All files beside the changes; it reads a folder from disk when it opens, at a
+      focus, on Home and after a call that writes files, and deleted files and folders stay in it from the status.
+      A changed text file opens on its side-by-side diff, with a Changes / File switch.
       Text is read up to 1 MB and images up to 64 MB. Markdown is rendered line by line: headings,
       lists, quotes and code blocks, without inline emphasis, links or tables. Checked by hand
       against a local `loreserver`: modified, deleted, added and whole-folder changes marked, and
@@ -156,12 +165,12 @@ million-row lists, and one native binary. In build order, foundations first:
       and a local-only repository. Not checked: the banner, as the local server runs without
       auth.
 - [x] Watch the working tree and scan on its own after a save; Add to ignore from the tree. There
-      is no file watcher, which would be a new dependency: the tab in view scans when the window
+      is no file watcher, which would be a new dependency: the one shown scans when the window
       gains focus and when it comes into view, which is when a save made in another program
       reaches the client. A save while the client keeps focus waits for Scan. A new file or
       folder not yet staged has, on right-click in the tree, Add to .loreignore and Ignore on
       this instance only (`.lore/ignore`), each a rule from the root with the filter syntax's
-      special characters escaped; the tab scans after. Checked by hand on a local-only
+      special characters escaped; it scans after. Checked by hand on a local-only
       repository: a folder and a file named `a[1]!.txt` leave the status once ignored.
 - [x] Branch graph. A Graph column in History draws each revision's node and the lines to its
       parents in lanes. A branch's history follows its own line, so once it is read the client
@@ -213,7 +222,7 @@ million-row lists, and one native binary. In build order, foundations first:
       off while the files are at an older version, with a hint to sync first. Starting a merge that
       conflicts, or cancelling one, makes the library forget which files were
       marked as changed before it, though the files stay as they were on disk, so the client scans
-      after either. Windows gives no cheap way to tell a file that is not downloaded, so Files
+      after either. Windows gives no cheap way to tell a file that is not downloaded, so the tree
       doesn't mark them. Checked by hand against a local `loreserver`, at the default and the
       smallest window: each page, a commit, push, undo, an older version and back, a merge settled
       by side, by hand and for all files, protecting and archiving a branch, locking and unlocking.

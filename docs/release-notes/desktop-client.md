@@ -29,6 +29,12 @@ type: feature
   actions when the pointer is over it. Ctrl+Enter commits from the message field, Ctrl+P opens the
   search and F5 refreshes; on macOS Cmd takes the place of Ctrl.
 
+  The client syncs each repository on its own unless it is paused in Settings: it pushes each
+  commit, publishes a new branch, and takes the remote's commits while no file is ticked for the
+  next commit. A merge, a sync over a modified file, and a working tree at an older version wait
+  for the user, with the reason beside Sync waiting; a push or sync that failed is tried again
+  when the window gains focus.
+
   The client scans for changes when its window gains focus, and refreshes when someone pushes,
   branches or locks, or on focus where the remote sends no notifications. A repository with only
   local data has what needs a remote turned off, and a signed-out banner offers Sign in.

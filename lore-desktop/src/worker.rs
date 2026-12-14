@@ -165,8 +165,8 @@ impl Change {
             .any(|step| matches!(step, Self::Merge(_) | Self::AbortMerge | Self::Sync(_)))
     }
 
-    /// Whether the change can fail with some of the files already written.
-    fn writes_files(&self) -> bool {
+    /// Whether the change writes files of the working tree, so can fail with some written.
+    pub(crate) fn writes_files(&self) -> bool {
         self.merges()
             || matches!(
                 self,

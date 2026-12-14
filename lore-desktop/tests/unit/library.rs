@@ -89,3 +89,18 @@ fn a_clone_goes_into_a_folder_named_after_the_last_segment() {
         Path::new("/work").join("game")
     );
 }
+
+#[test]
+fn same_path_ignores_ending_separators_and_on_windows_case_and_separators() {
+    use lore_desktop::library::same_path;
+    assert!(same_path("/w/a/", "/w/a"));
+    assert!(!same_path("/w/a", "/w/b"));
+    assert!(!same_path("/w/a", "/w/ab"));
+    if cfg!(windows) {
+        assert!(same_path(r"C:\W\A\", "c:/w/a"));
+        // Only ASCII letters are folded.
+        assert!(!same_path(r"D:\Über", r"d:\über"));
+    } else {
+        assert!(!same_path("/w/A", "/w/a"));
+    }
+}

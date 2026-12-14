@@ -310,6 +310,8 @@ impl Instance {
                         if theme::icon_button(ui, Icon::FolderOut, REVEAL).clicked() {
                             asked = Some(FileAction::Reveal);
                         }
+                        // Among all files an ignored one is offered too, and its history is empty:
+                        // the tree reads no ignore rules.
                         let added = row
                             .mark
                             .is_some_and(|mark| mark.action == LoreFileAction::Add);

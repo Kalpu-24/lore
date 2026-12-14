@@ -35,7 +35,12 @@ fn paths(list: &[&str]) -> Vec<String> {
 
 /// A window whose one tab's status holds `rows` unstaged files.
 fn window_with(rows: usize) -> LoreDesktop {
-    let mut app = LoreDesktop::new(paths(&["instance"]), None);
+    window_at("instance", rows)
+}
+
+/// A window on the instance at `path`, as [`window_with`] gives.
+fn window_at(path: &str, rows: usize) -> LoreDesktop {
+    let mut app = LoreDesktop::new(paths(&[path]), None);
     let status = &mut app.tabs[0].status;
     status.start();
     status.apply(StatusMessage::Begin);
@@ -190,8 +195,12 @@ fn home_draws_all_the_files_and_a_markdown_preview() {
 
 #[test]
 fn the_repository_menu_switches_without_opening_one_twice() {
-    let mut app = LoreDesktop::new(paths(&["a", "b"]), Some("a".to_owned()));
-    app.tabs[0].wanted = Some(Wanted::Repository("b".to_owned()));
+    // The instances read their folders' status as they come into view.
+    let dir = TempDir::new("desktop-menu-");
+    let (a, b) = (dir.child("a"), dir.child("b"));
+    let [a, b] = [a.to_str().unwrap(), b.to_str().unwrap()].map(str::to_owned);
+    let mut app = LoreDesktop::new(vec![a.clone(), b.clone()], Some(a.clone()));
+    app.tabs[0].wanted = Some(Wanted::Repository(b.clone()));
     draw(&mut app, 1);
     assert_eq!(app.active, 1);
 
@@ -200,10 +209,20 @@ fn the_repository_menu_switches_without_opening_one_twice() {
     draw(&mut app, 1);
     assert_eq!(titles(&app), ["a", "b", "Home"]);
     assert_eq!(app.active, 2);
-    assert_eq!(app.open_paths(), ["a", "b"]);
+    assert_eq!(app.open_paths(), [a.clone(), b]);
 
     // Opening one already open from there shows it, rather than a second of it.
-    app.tabs[2] = lore_desktop::instance::Instance::new("a/".to_owned());
+    let others = [&app.tabs[..2], &[][..]];
+    assert_eq!(
+        lore_desktop::instance::already_open(others, &format!("{a}/")),
+        Some(a.as_str())
+    );
+    assert_eq!(lore_desktop::instance::already_open(others, "c"), None);
+    // A create or clone into its path is left to finish first.
+    app.tabs[2] = lore_desktop::instance::Instance::new(format!("{a}/"));
+    app.tabs[2].opened = false;
+    assert!(!app.keep_one_per_path());
+    app.tabs[2].opened = true;
     assert!(app.keep_one_per_path());
     assert_eq!(titles(&app), ["a", "b"]);
     assert_eq!(app.active, 0);
@@ -237,7 +256,12 @@ fn count(read: usize) -> Count {
 /// A tab on `feature`, at its latest revision, with `main` beside it: `main` is a, b and c, and
 /// `feature` left it at b, where the history read of it starts unless `whole`.
 fn tab_on_feature(whole: bool) -> Instance {
-    let mut tab = Instance::new("instance".to_owned());
+    tab_on_feature_at("instance", whole)
+}
+
+/// A tab on the instance at `path`, as [`tab_on_feature`] gives.
+fn tab_on_feature_at(path: &str, whole: bool) -> Instance {
+    let mut tab = Instance::new(path.to_owned());
     tab.status.revision = Some(RevisionSummary {
         repository: String::new(),
         branch: "feature".to_owned(),
@@ -518,7 +542,8 @@ fn the_search_shortcut_waits_for_a_dialog_to_close() {
 
 #[test]
 fn f5_refreshes_once_no_dialog_is_open() {
-    let mut app = window_with(3);
+    let dir = TempDir::new("desktop-f5-");
+    let mut app = window_at(dir.path().to_str().unwrap(), 3);
     app.tabs[0].pending_confirm = Some(Change::AbortMerge);
     let ctx = egui::Context::default();
     lore_desktop::theme::apply(&ctx);
@@ -744,4 +769,174 @@ fn every_view_draws_with_a_merge_in_conflict_and_commits_to_list() {
         let (shapes, _) = draw(&mut app, 1);
         assert!(shapes > 0, "{view:?}");
     }
+}
+
+#[test]
+fn auto_sync_pushes_and_syncs_but_leaves_a_merge_to_the_user() {
+    use lore_desktop::instance::auto_sync::Step;
+    use lore_desktop::instance::auto_sync::next_step;
+    assert_eq!(next_step(RemoteState::Ahead, false, true), Step::Push);
+    assert_eq!(next_step(RemoteState::NoBranch, true, false), Step::Push);
+    assert_eq!(next_step(RemoteState::Behind, false, true), Step::Sync);
+    // Ticked files, or an older version gone to, wait for the user.
+    for (staged, at_latest) in [(true, true), (false, false)] {
+        assert!(matches!(
+            next_step(RemoteState::Behind, staged, at_latest),
+            Step::Wait(_)
+        ));
+    }
+    assert!(matches!(
+        next_step(RemoteState::Diverged, false, true),
+        Step::Wait(_)
+    ));
+    for remote in [
+        RemoteState::InSync,
+        RemoteState::Unavailable,
+        RemoteState::Unauthorized,
+    ] {
+        assert_eq!(next_step(remote, false, true), Step::Nothing);
+    }
+}
+
+/// A tab opened at `path` on a branch that stands `remote` against its remote.
+fn tab_standing(path: &str, remote: RemoteState) -> Instance {
+    let mut tab = tab_on_feature_at(path, true);
+    tab.opened = true;
+    tab.status.remote_url = Some("lore://localhost".to_owned());
+    tab.status.revision.as_mut().unwrap().remote = remote;
+    tab
+}
+
+#[test]
+fn auto_sync_acts_once_for_how_the_instance_stands_unless_paused() {
+    // The pushes and syncs it starts run on an empty folder, and fail there.
+    let dir = TempDir::new("desktop-auto-sync-");
+    let path = dir.path().to_str().unwrap();
+    let ctx = egui::Context::default();
+    let mut paused = Library::default();
+    paused.paused.insert(path.to_owned());
+    let mut tab = tab_standing(path, RemoteState::Ahead);
+    tab.auto_sync(&ctx, &paused);
+    assert!(!tab.status.is_running());
+    tab.auto_sync(&ctx, &Library::default());
+    assert!(tab.status.is_running());
+    assert!(tab.auto.running);
+
+    // A merge waits for the user, with the reason, and is not asked again while nothing changes.
+    let mut tab = tab_standing(path, RemoteState::Diverged);
+    tab.auto_sync(&ctx, &Library::default());
+    assert!(!tab.status.is_running());
+    assert!(tab.auto.waiting.is_some());
+    tab.auto.waiting = None;
+    tab.auto_sync(&ctx, &Library::default());
+    assert!(tab.auto.waiting.is_none());
+
+    // What a change it started failed at is its reason to wait, rather than a problem shown.
+    let mut tab = tab_standing(path, RemoteState::Behind);
+    tab.auto_sync(&ctx, &Library::default());
+    tab.status.apply(StatusMessage::Complete(Err(
+        "Local modifications prevent synchronization".into(),
+    )));
+    tab.auto_sync_finished();
+    assert!(tab.status.problem().is_none());
+    assert_eq!(
+        tab.auto.waiting.as_deref(),
+        Some("Local modifications prevent synchronization")
+    );
+}
+
+/// Gives the `tab` a status that lists the file at `path` in `section` alone, at the same revision.
+fn list_one(tab: &mut Instance, path: &str, section: Section) {
+    let revision = tab.status.revision.clone();
+    tab.status.start();
+    tab.status.apply(StatusMessage::Begin);
+    tab.status.apply(StatusMessage::File(FileRow {
+        path: path.to_owned(),
+        from_path: None,
+        action: LoreFileAction::Keep,
+        size: 1,
+        section,
+        folder: false,
+        resolved: false,
+    }));
+    tab.status.apply(StatusMessage::Complete(Ok(())));
+    tab.status.revision = revision;
+}
+
+#[test]
+fn auto_sync_holds_off_during_a_merge_on_a_local_repository_and_before_one_opens() {
+    let dir = TempDir::new("desktop-auto-sync-gates-");
+    let path = dir.path().to_str().unwrap();
+    let ctx = egui::Context::default();
+    let library = Library::default();
+    let mut merging = tab_standing(path, RemoteState::Ahead);
+    merging.status.revision.as_mut().unwrap().pending_merge = Some("x".to_owned());
+    let mut local = tab_standing(path, RemoteState::Ahead);
+    local.status.remote_url = Some(String::new());
+    let mut cloning = tab_standing(path, RemoteState::Ahead);
+    cloning.opened = false;
+    for mut tab in [merging, local, cloning] {
+        tab.auto_sync(&ctx, &library);
+        assert!(!tab.status.is_running());
+    }
+}
+
+#[test]
+fn auto_sync_starts_once_the_ticked_files_are_unticked() {
+    let dir = TempDir::new("desktop-auto-sync-untick-");
+    let path = dir.path().to_str().unwrap();
+    let ctx = egui::Context::default();
+    let mut tab = tab_standing(path, RemoteState::Behind);
+    list_one(&mut tab, "a.txt", Section::Staged);
+    tab.auto_sync(&ctx, &Library::default());
+    assert!(!tab.status.is_running());
+    assert!(tab.auto.waiting.is_some());
+    // The same file, unticked, leaves the count of changes as it was.
+    list_one(&mut tab, "a.txt", Section::Unstaged);
+    tab.auto_sync(&ctx, &Library::default());
+    assert!(tab.status.is_running());
+}
+
+#[test]
+fn auto_sync_leaves_an_older_version_gone_to_where_it_is() {
+    let dir = TempDir::new("desktop-auto-sync-older-");
+    let path = dir.path().to_str().unwrap();
+    let ctx = egui::Context::default();
+    let mut tab = tab_standing(path, RemoteState::Behind);
+    tab.status.revision.as_mut().unwrap().revision = "x".to_owned();
+    tab.auto_sync(&ctx, &Library::default());
+    assert!(!tab.status.is_running());
+    assert!(tab.auto.waiting.is_some());
+}
+
+#[test]
+fn auto_sync_tries_a_failed_push_again_once_the_remote_is_back_or_at_a_focus() {
+    let dir = TempDir::new("desktop-auto-sync-retry-");
+    let path = dir.path().to_str().unwrap();
+    let ctx = egui::Context::default();
+    let failed_push = || {
+        let mut tab = tab_standing(path, RemoteState::Ahead);
+        tab.auto_sync(&ctx, &Library::default());
+        tab.status
+            .apply(StatusMessage::Complete(Err("The remote is away".into())));
+        tab.auto_sync_finished();
+        tab.auto_sync(&ctx, &Library::default());
+        assert!(!tab.status.is_running());
+        tab
+    };
+
+    // The remote away, then back, at the same standing.
+    let mut tab = failed_push();
+    let remote = |tab: &mut Instance, remote| tab.status.revision.as_mut().unwrap().remote = remote;
+    remote(&mut tab, RemoteState::Unavailable);
+    tab.auto_sync(&ctx, &Library::default());
+    remote(&mut tab, RemoteState::Ahead);
+    tab.auto_sync(&ctx, &Library::default());
+    assert!(tab.status.is_running());
+
+    // The window gaining focus.
+    let mut tab = failed_push();
+    tab.focused(false);
+    tab.auto_sync(&ctx, &Library::default());
+    assert!(tab.status.is_running());
 }

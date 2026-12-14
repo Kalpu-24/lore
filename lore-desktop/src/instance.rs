@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! One repository instance's tab: what it holds, and the calls that read and change it. Its
+//! One repository instance in the window: what it holds, and the calls that read and change it. Its
 //! modules draw it: the frame around the pages, each page, and the dialogs over them.
 
 use std::collections::HashMap;
@@ -61,6 +61,10 @@ use crate::worker::repainting_channel;
 use crate::worker::spawn_read;
 use crate::worker::spawn_status;
 
+#[cfg(feature = "test-util")]
+pub mod auto_sync;
+#[cfg(not(feature = "test-util"))]
+mod auto_sync;
 mod branches;
 mod changes;
 mod conflicts;
@@ -106,6 +110,8 @@ pub struct Instance {
     committing: Option<String>,
     /// The branches, and with them the history, are read again once the running call succeeds.
     reloads: bool,
+    /// The running call writes files of the working tree, so the tree reads the disk after it.
+    writes_files: bool,
     /// The running call takes or releases locks, so they are read again once it succeeds.
     changes_locks: bool,
     /// A change waiting for the user to confirm it.
@@ -154,16 +160,18 @@ pub struct Instance {
     live_messages: Option<mpsc::Receiver<NotifyMessage>>,
     /// When the status was last read.
     updated: Option<chrono::DateTime<chrono::Local>>,
-    /// The tab holds a repository; until it does, it shows the home page.
+    /// The instance holds a repository; until it does, it shows the home page.
     opened: bool,
     home: HomeState,
-    /// The path of a repository the tab read for the first time, for the window's list of
+    /// The path of a repository the instance read for the first time, for the window's list of
     /// repositories opened before.
     newly_read: Option<String>,
     /// The path last given to `newly_read`.
     recorded: Option<String>,
     /// What the user asked of the window, since it last asked.
     wanted: Option<Wanted>,
+    /// Pushing and syncing on its own.
+    auto: auto_sync::AutoSync,
 
     /// The changed files or all of them, and the file open.
     tree: FileTree,
@@ -194,7 +202,7 @@ impl Drop for Instance {
     }
 }
 
-/// The page a tab shows beside its navigation.
+/// The page an instance shows beside its navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
     /// The changed files or all of them, the next commit and the latest ones.
@@ -272,6 +280,7 @@ impl Instance {
             commit_message: String::new(),
             committing: None,
             reloads: false,
+            writes_files: false,
             changes_locks: false,
             pending_confirm: None,
             view: View::default(),
@@ -306,6 +315,7 @@ impl Instance {
             newly_read: None,
             recorded: None,
             wanted: None,
+            auto: auto_sync::AutoSync::default(),
             tree: FileTree::default(),
             tree_filter: None,
             open: None,
@@ -322,7 +332,7 @@ impl Instance {
         }
     }
 
-    /// The path of a repository the tab has read for the first time since the last call.
+    /// The path of a repository the instance has read for the first time since the last call.
     pub fn take_newly_read(&mut self) -> Option<String> {
         self.newly_read.take()
     }
@@ -404,8 +414,8 @@ impl Instance {
         ));
     }
 
-    /// Ends the tab's subscription, if it has one.
-    // ponytail: the library keeps one subscription per repository, so two tabs on instances of
+    /// Ends the instance's subscription, if it has one.
+    // ponytail: the library keeps one subscription per repository, so two instances of
     // the same repository share it, and closing one ends the other's live updates until it
     // switches instance; track subscribers per repository if that matters.
     fn unsubscribe(&mut self) {
@@ -425,14 +435,18 @@ impl Instance {
         self.live.live = Live::Off;
     }
 
-    /// The window gained focus, or the tab came into view when `shown`. Without notifications the
-    /// pages may be out of date, and the tab in view scans for files saved elsewhere meanwhile.
+    /// The window gained focus, or the instance came into view when `shown`. Without
+    /// notifications the pages may be out of date, and the one shown scans for files saved
+    /// elsewhere meanwhile. A push or sync that failed on its own is tried again.
     // ponytail: no file watcher, so a save while the window keeps focus waits for Scan or the
     // next focus; watch the tree (the `notify` crate) if that proves too late.
     pub fn focused(&mut self, shown: bool) {
         self.live.focused();
+        self.auto_sync_focused();
         self.scan_pending |= shown && self.opened;
-        if shown && !self.opened {
+        if shown && self.opened {
+            self.tree.reread();
+        } else if shown {
             self.home.reread();
         }
     }
@@ -727,12 +741,12 @@ impl Instance {
         self.instance_path.trim()
     }
 
-    /// The tab holds a repository, rather than the home page.
+    /// The instance holds a repository, rather than the home page.
     pub fn opened(&self) -> bool {
         self.opened
     }
 
-    /// The tab's label: the working tree's directory name, or the home page's.
+    /// The instance's label: the working tree's directory name, or the home page's.
     pub fn title(&self) -> String {
         if self.opened {
             folder_name(self.path()).to_owned()
@@ -836,6 +850,7 @@ impl Instance {
             _ => None,
         });
         self.changes_locks = any(|step| matches!(step, Change::Lock(_) | Change::Unlock { .. }));
+        self.writes_files = any(Change::writes_files);
         self.reloads = match &change {
             Change::None => !scan,
             _ => any(|step| {
@@ -884,11 +899,12 @@ impl Instance {
         });
         if finished {
             settle(&mut self.status.progress);
+            self.auto_sync_finished();
         }
         if read {
             self.status_read(ctx, clean);
         }
-        // A create or clone that failed leaves the tab on the home page, with the reason.
+        // A create or clone that failed leaves the instance on the home page, with the reason.
         if !self.opened
             && let Progress::Failed(error) = &self.status.progress
         {
@@ -954,7 +970,7 @@ impl Instance {
             finder.drain();
         }
         drain(&mut self.live_messages, |message| self.live.apply(message));
-        // A change the remote reported, or a scan asked for, waits for the tab's own call to
+        // A change the remote reported, or a scan asked for, waits for the instance's own call to
         // finish, so none is lost. A scan started first reads the status for the refresh too.
         if self.idle() {
             let stale = self.live.take_stale();
@@ -965,13 +981,14 @@ impl Instance {
                 self.refresh(ctx);
             }
         }
+        self.auto_sync(ctx, library);
     }
 
     /// Brings the pages in line with a status just read, before which there was no conflict
     /// where `clean`.
     #[lore_macro::test_pub]
     fn status_read(&mut self, ctx: &egui::Context, clean: bool) {
-        // A create or clone the home page started is done: the tab holds the repository.
+        // A create or clone the home page started is done: the instance holds the repository.
         self.opened = true;
         self.updated = Some(chrono::Local::now());
         let path = self.path().to_owned();
@@ -992,6 +1009,10 @@ impl Instance {
                 .into_iter()
                 .flat_map(|section| self.status.files(section)),
         );
+        // The status holds what changed by hand; what the call wrote may have left it.
+        if std::mem::take(&mut self.writes_files) {
+            self.tree.reread();
+        }
         self.follow_merge(clean);
         self.reread_open(ctx);
         // A commit just made, here or by another program, is not in the history yet. Until it is
@@ -1011,6 +1032,14 @@ impl Instance {
             self.load_locks(ctx);
         }
     }
+}
+
+/// The path of the instance among `others` open on the repository at `path`, written as it may
+/// be.
+#[lore_macro::test_pub]
+fn already_open<'a>(others: [&'a [Instance]; 2], path: &str) -> Option<&'a str> {
+    let mut paths = others.into_iter().flatten().map(Instance::path);
+    paths.find(|open| !open.is_empty() && crate::library::same_path(open, path))
 }
 
 /// Marks a call that ended without its outcome as failed.

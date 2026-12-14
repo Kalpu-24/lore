@@ -14,6 +14,9 @@ use crate::library::same_path;
 const OPEN_INSTANCES: &str = "open_instances";
 /// The key the repositories opened before and the remotes are stored under.
 const LIBRARY: &str = "library";
+/// The key the repositories whose automatic sync is paused are stored under, apart from the
+/// library so that what older clients stored still reads.
+const PAUSED: &str = "auto_sync_paused";
 
 /// The desktop client's window.
 #[lore_macro::test_pub]
@@ -30,7 +33,7 @@ pub struct LoreDesktop {
 
 impl LoreDesktop {
     /// A window on the instances open when the client last closed, and on `opened`, the path
-    /// given on the command line, which becomes the active tab.
+    /// given on the command line, which is the one shown.
     pub fn new(remembered: Vec<String>, opened: Option<String>) -> Self {
         let mut paths: Vec<String> = Vec::new();
         for path in remembered {
@@ -81,7 +84,7 @@ impl LoreDesktop {
             .collect()
     }
 
-    /// Closes the tab at `index`. A call it was running finishes on its own; nothing is left to
+    /// Closes the instance at `index`. A call it was running finishes on its own; nothing is left to
     /// show its result.
     pub fn close(&mut self, index: usize) {
         self.tabs.remove(index);
@@ -146,12 +149,18 @@ impl LoreDesktop {
             });
     }
 
-    /// Where the tab shown has just opened a repository open in another, shows that one in its
-    /// place, rather than the same repository twice. Returns whether it did.
-    pub fn keep_one_per_path(&mut self) -> bool {
-        let path = self.tabs[self.active].path();
+    /// Where the instance shown has opened a repository open in another, shows that one in its
+    /// place, rather than the same repository twice. Returns whether it did. One still running a
+    /// create or clone is left to finish.
+    #[lore_macro::test_pub]
+    fn keep_one_per_path(&mut self) -> bool {
+        let shown = &self.tabs[self.active];
+        let path = shown.path();
+        if path.is_empty() || !shown.opened() {
+            return false;
+        }
         let other = self.tabs.iter().enumerate().position(|(index, tab)| {
-            index != self.active && !path.is_empty() && same_path(tab.path(), path)
+            index != self.active && !tab.path().is_empty() && same_path(tab.path(), path)
         });
         let Some(other) = other else {
             return false;
@@ -174,14 +183,20 @@ impl eframe::App for LoreDesktop {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, OPEN_INSTANCES, &self.open_paths());
         eframe::set_value(storage, LIBRARY, &self.library.to_stored());
+        eframe::set_value(storage, PAUSED, &self.library.paused);
     }
 }
 
-/// The repositories opened before and the remotes, as they were stored.
+/// The repositories opened before, the remotes and the paused repositories, as they were stored.
 pub fn remembered_library(storage: Option<&dyn eframe::Storage>) -> Library {
-    storage
-        .and_then(|storage| eframe::get_value(storage, LIBRARY))
-        .map_or_else(Library::default, Library::from_stored)
+    let Some(storage) = storage else {
+        return Library::default();
+    };
+    let library = eframe::get_value(storage, LIBRARY);
+    Library {
+        paused: eframe::get_value(storage, PAUSED).unwrap_or_default(),
+        ..library.map_or_else(Library::default, Library::from_stored)
+    }
 }
 
 /// The instances open when the client last closed.

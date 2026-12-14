@@ -238,7 +238,7 @@ impl Instance {
     pub(super) fn graph_cell(&self, ui: &mut egui::Ui, listing: &Listing, at: usize, lane: f32) {
         let lanes = listing.lanes as f32;
         let lane = lane.min(GRAPH_WIDTH / lanes);
-        let size = egui::vec2(graph_width(listing, lane), ui.available_height());
+        let size = egui::vec2(lane * lanes, ui.available_height());
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let graph = &listing.graph[at];
         let row = |row: usize| &self.history.revisions[listing.rows[row]];
@@ -409,7 +409,7 @@ impl Instance {
             130.0
         };
         let selected = self.history.selected.as_deref() == Some(row.revision.as_str());
-        let from = past_graph(graph, LANE, 8.0);
+        let from = Some(past_graph(ui, graph, LANE, 8.0));
         let (response, ()) = theme::row_from(ui, COMMIT_ROW, selected, title, from, |ui, _| {
             theme::from_right(
                 ui,
@@ -482,7 +482,7 @@ impl Instance {
         graph: Option<(&Listing, usize)>,
     ) -> bool {
         let title = self.title_of(&row.revision).unwrap_or_default();
-        let from = past_graph(graph, NARROW_LANE, 6.0);
+        let from = Some(past_graph(ui, graph, NARROW_LANE, 6.0));
         let (response, ()) = theme::row_from(ui, TALL_ROW, false, &title, from, |ui, _| {
             if let Some((listing, at)) = graph {
                 self.graph_cell(ui, listing, at, NARROW_LANE);
@@ -834,11 +834,11 @@ fn graph_width(listing: &Listing, lane: f32) -> f32 {
 }
 
 /// Where the line under a row starts past its `graph`, drawn with lanes up to `lane` wide and
-/// `gap` before the text.
-fn past_graph(graph: Option<(&Listing, usize)>, lane: f32, gap: f32) -> Option<f32> {
-    Some(graph.map_or(0.0, |(listing, _)| {
-        theme::ROW_MARGIN + graph_width(listing, lane) + gap
-    }))
+/// `gap` and the item spacing before the text.
+fn past_graph(ui: &egui::Ui, graph: Option<(&Listing, usize)>, lane: f32, gap: f32) -> f32 {
+    graph.map_or(0.0, |(listing, _)| {
+        theme::ROW_MARGIN + graph_width(listing, lane) + ui.spacing().item_spacing.x + gap
+    })
 }
 
 /// A filter that opens a menu: its icon, what it is set to, and a chevron.

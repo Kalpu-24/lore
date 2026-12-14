@@ -10,6 +10,7 @@ use super::MERGING;
 use super::NO_REMOTE;
 use super::View;
 use super::Wanted;
+use super::already_open;
 use super::branches::NewBranch;
 use super::finder::Finder;
 use super::finder::Purpose;
@@ -24,7 +25,6 @@ use crate::home::remote_state;
 use crate::icon::Icon;
 use crate::library::Library;
 use crate::library::folder_name;
-use crate::library::same_path;
 use crate::notify::Live;
 use crate::status::RemoteState;
 use crate::status::Section;
@@ -52,14 +52,41 @@ pub fn switch_to(branch: &str) -> Change {
     }
 }
 
-/// How the instance stands against its remote: whether the remote answers, since the Sync and
-/// Push buttons count what there is to exchange.
-fn standing(status: &StatusModel) -> Option<(Icon, &'static str, egui::Color32)> {
+/// How the instance stands against its remote: whether the remote answers, and whether it is in
+/// sync, or its automatic sync is `paused` or `waiting`. The Sync and Push buttons count what
+/// there is to exchange.
+fn standing(
+    status: &StatusModel,
+    paused: bool,
+    waiting: bool,
+) -> Option<(Icon, &'static str, egui::Color32)> {
     match status.revision.as_ref()?.remote {
         RemoteState::Unavailable | RemoteState::Unauthorized => remote_state(status),
         _ if status.local_only() => remote_state(status),
+        _ if paused => Some((Icon::Cloud, "Sync paused", theme::TEXT_SOFT)),
+        _ if waiting => Some((Icon::Warning, "Sync waiting", theme::WARNING)),
+        RemoteState::InSync => Some((Icon::CloudCheck, "Synced", theme::ADDED)),
         _ => Some((Icon::CloudCheck, "Online", theme::ADDED)),
     }
+}
+
+/// Buttons for the open repositories: the `others` before and after the one at `here`, which is
+/// shown selected where it is a repository. The path of the one clicked, other than `here`.
+fn repository_buttons(ui: &mut egui::Ui, others: [&[Instance]; 2], here: &str) -> Option<String> {
+    let [before, after] = others;
+    let paths = before.iter().map(Instance::path);
+    let paths = paths
+        .chain(std::iter::once(here))
+        .chain(after.iter().map(Instance::path));
+    let mut wanted = None;
+    for path in paths.filter(|path| !path.is_empty()) {
+        let selected = path == here;
+        let item = egui::Button::selectable(selected, (Icon::Box.atom(), folder_name(path)));
+        if ui.add(item).on_hover_text(path).clicked() && !selected {
+            wanted = Some(path.to_owned());
+        }
+    }
+    wanted
 }
 
 impl Instance {
@@ -71,21 +98,32 @@ impl Instance {
                 let note = self.status.note.as_ref();
                 note.map_or_else(|| format!("Setting up {}…", self.path()), |n| n.0.clone())
             });
+            // The page is disabled while busy, so the open repositories stay in reach above it.
+            let any_open = others.iter().flat_map(|tabs| tabs.iter());
+            if busy.is_some() && any_open.clone().any(|tab| !tab.path().is_empty()) {
+                egui::Panel::top("open repositories")
+                    .show_separator_line(false)
+                    .frame(page(egui::Margin::symmetric(24, 12)))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.weak("Open");
+                            if let Some(path) = repository_buttons(ui, others, "") {
+                                self.wanted = Some(Wanted::Repository(path));
+                            }
+                        });
+                    });
+            }
             let mut action = None;
             egui::CentralPanel::default().show(ui, |ui| {
                 action = self.home.show(ui, library, busy.as_deref());
             });
             // A repository open already is shown as it is, rather than read again here.
-            let open = |path: &str| {
-                let mut tabs = others.iter().flat_map(|tabs| tabs.iter());
-                tabs.find(|tab| !tab.path().is_empty() && same_path(tab.path(), path))
-            };
             let shown = match &action {
-                Some(HomeAction::Open(path)) => open(path),
+                Some(HomeAction::Open(path)) => already_open(others, path),
                 _ => None,
             };
-            if let Some(tab) = shown {
-                self.wanted = Some(Wanted::Repository(tab.path().to_owned()));
+            if let Some(path) = shown {
+                self.wanted = Some(Wanted::Repository(path.to_owned()));
             } else if let Some(action) = action {
                 self.act(ui.ctx(), action);
             }
@@ -95,7 +133,7 @@ impl Instance {
             .resizable(false)
             .exact_size(theme::NAV_WIDTH)
             .frame(page(egui::Margin::symmetric(14, 0)))
-            .show(ui, |ui| self.nav(ui, others));
+            .show(ui, |ui| self.nav(ui, others, library));
         egui::Panel::top("head")
             .exact_size(HEAD)
             .frame(page(egui::Margin::symmetric(PAGE_MARGIN, 0)))
@@ -158,9 +196,10 @@ impl Instance {
         }
     }
 
-    /// The column beside the pages: the repository with the others `open` to switch to, the
-    /// pages, and below them how it stands against its remote.
-    fn nav(&mut self, ui: &mut egui::Ui, others: [&[Instance]; 2]) {
+    /// The column beside the pages: the repository with the window's `others` to switch to, the
+    /// pages, and below them how it stands against its remote and the settings, which the
+    /// `library` keeps.
+    fn nav(&mut self, ui: &mut egui::Ui, others: [&[Instance]; 2], library: &mut Library) {
         let below = egui::Margin {
             top: 8,
             bottom: 18,
@@ -171,9 +210,9 @@ impl Instance {
             .frame(page(below))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                self.standing(ui);
+                self.standing(ui, library.is_paused(self.path()));
                 let settings = theme::nav_item(ui, Icon::Settings, "Settings", None, 0, false);
-                egui::Popup::menu(&settings).show(|ui| self.settings_menu(ui));
+                egui::Popup::menu(&settings).show(|ui| self.settings_menu(ui, library));
             });
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.add_space(12.0);
@@ -217,7 +256,7 @@ impl Instance {
         }
     }
 
-    /// The repository's name, over a menu of the repositories `open` to switch to and of what to
+    /// The repository's name, over a menu of the window's `others` to switch to and of what to
     /// do with this one.
     fn repository_menu(&mut self, ui: &mut egui::Ui, others: [&[Instance]; 2]) {
         let name = self.title();
@@ -237,20 +276,8 @@ impl Instance {
         });
         let button = button.on_hover_text(self.path());
         egui::Popup::menu(&button).show(|ui| {
-            let [before, after] = others;
-            let paths = before.iter().map(|tab| (tab.path(), false));
-            let paths = paths
-                .chain(std::iter::once((self.path(), true)))
-                .chain(after.iter().map(|tab| (tab.path(), false)));
-            let mut wanted = None;
-            for (path, here) in paths.filter(|(path, _)| !path.is_empty()) {
-                let item = egui::Button::selectable(here, (Icon::Box.atom(), folder_name(path)));
-                if ui.add(item).on_hover_text(path).clicked() && !here {
-                    wanted = Some(Wanted::Repository(path.to_owned()));
-                }
-            }
-            if wanted.is_some() {
-                self.wanted = wanted;
+            if let Some(path) = repository_buttons(ui, others, self.path()) {
+                self.wanted = Some(Wanted::Repository(path));
             }
             ui.separator();
             if ui.button((Icon::Home.atom(), "All repositories")).clicked() {
@@ -277,25 +304,9 @@ impl Instance {
         });
     }
 
-    /// How the instance stands against its remote, or the running call's progress.
-    fn standing(&self, ui: &mut egui::Ui) {
-        let mut hover = Vec::new();
-        if let Some(revision) = &self.status.revision {
-            hover.push(revision.remote.label().to_owned());
-            hover.push(format!("Revision {}", revision.revision_number));
-        }
-        if let Some(updated) = self.updated {
-            hover.push(format!("Updated {}", updated.format("%H:%M:%S")));
-            match &self.live.live {
-                Live::On => {
-                    hover.push("Refreshes when someone pushes, branches or locks".to_owned());
-                }
-                Live::Unavailable(reason) => hover.push(format!(
-                    "No live updates, so it refreshes when the window gains focus: {reason}"
-                )),
-                Live::Off | Live::Subscribing => {}
-            }
-        }
+    /// How the instance stands against its remote and syncs with it, unless `paused`, or the
+    /// running call's progress.
+    fn standing(&self, ui: &mut egui::Ui, paused: bool) {
         let size = egui::vec2(ui.available_width(), 36.0);
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
         let mut ui = ui.new_child(
@@ -319,18 +330,64 @@ impl Instance {
                 bar.set_width(bar.width() * fraction);
                 ui.painter().rect_filled(bar, 1, theme::TEXT_SOFT);
             }
-        } else if let Some((icon, label, colour)) = standing(&self.status) {
+        } else if let Some((icon, label, colour)) =
+            standing(&self.status, paused, self.auto.waiting.is_some())
+        {
             icon.show(&mut ui, 18.0, colour);
             ui.add_space(3.0);
             theme::line(&mut ui, label, theme::TEXT_SOFT);
         }
-        if !hover.is_empty() {
-            response.on_hover_text(hover.join("\n"));
-        }
+        let Some(revision) = &self.status.revision else {
+            return;
+        };
+        response.on_hover_ui(|ui| {
+            if let Some(waiting) = &self.auto.waiting {
+                ui.label(waiting);
+            }
+            if !self.status.local_only() {
+                ui.label(if paused {
+                    "Automatic sync is paused; turn it on in Settings"
+                } else {
+                    "Pushes your commits and takes the remote's as they come"
+                });
+            }
+            ui.label(revision.remote.label());
+            ui.label(format!("Revision {}", revision.revision_number));
+            if let Some(updated) = self.updated {
+                ui.label(format!("Updated {}", updated.format("%H:%M:%S")));
+                match &self.live.live {
+                    Live::On => {
+                        ui.label("Refreshes when someone pushes, branches or locks");
+                    }
+                    Live::Unavailable(reason) => {
+                        ui.label(format!(
+                            "No live updates, so it refreshes when the window gains focus: \
+                             {reason}"
+                        ));
+                    }
+                    Live::Off | Live::Subscribing => {}
+                }
+            }
+        });
     }
 
-    /// What the instance keeps in its working tree, and signing in or out.
-    fn settings_menu(&mut self, ui: &mut egui::Ui) {
+    /// Whether the instance syncs on its own, which the `library` keeps, what it keeps in its
+    /// working tree, and signing in or out.
+    fn settings_menu(&mut self, ui: &mut egui::Ui, library: &mut Library) {
+        if !self.status.local_only() {
+            let mut on = !library.is_paused(self.path());
+            let toggle = ui.checkbox(&mut on, "Sync automatically").on_hover_text(
+                "Push each commit and publish a new branch, and take the remote's commits as they \
+                 come while nothing local stands in the way",
+            );
+            if toggle.changed() {
+                library.set_paused(self.path(), !on);
+                if on {
+                    self.auto_sync_again();
+                }
+            }
+            ui.separator();
+        }
         let idle = self.idle();
         let label = if self.custom_view {
             "Edit view (some paths left out)…"

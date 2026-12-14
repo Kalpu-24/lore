@@ -87,6 +87,8 @@ pub struct FileTree {
     all: bool,
     /// The folders open while every file is shown; the others are closed.
     opened: BTreeSet<String>,
+    /// What each open folder held on disk when it was last read; `""` is the root.
+    on_disk: HashMap<String, BTreeSet<Entry>>,
     /// What the names shown are searched for; empty shows them all.
     search: String,
     /// The rows shown, in order.
@@ -103,6 +105,7 @@ impl FileTree {
                 all: self.all,
                 ..Self::default()
             };
+            self.reread();
         }
     }
 
@@ -185,6 +188,9 @@ impl FileTree {
         };
         if !set.remove(path) {
             set.insert(path.to_owned());
+            if self.all {
+                self.read_disk(path);
+            }
         }
         self.rebuild();
     }
@@ -194,15 +200,20 @@ impl FileTree {
         self.all
     }
 
-    /// Shows every file of the working tree when `all`, or the changed ones alone.
+    /// Shows every file of the working tree when `all`, read from disk again, or the changed ones
+    /// alone.
     pub fn set_all(&mut self, all: bool) {
         if self.all != all {
             self.all = all;
-            self.rebuild();
+            if all {
+                self.reread();
+            } else {
+                self.rebuild();
+            }
         }
     }
 
-    /// Shows every file, with the folders that hold the one at `path` open.
+    /// Shows every file, with the folders that hold the one at `path` open, read from disk again.
     pub fn reveal_file(&mut self, path: &str) {
         self.all = true;
         let mut rest = path;
@@ -210,14 +221,27 @@ impl FileTree {
             self.opened.insert(folder.to_owned());
             rest = folder;
         }
+        self.reread();
+    }
+
+    /// Reads the open folders from disk again, while every file is shown. Nothing else reads
+    /// them, so a status read lays out what was read before.
+    pub fn reread(&mut self) {
+        if !self.all {
+            return;
+        }
+        self.on_disk.clear();
+        self.read_disk("");
+        for folder in self.opened.clone() {
+            self.read_disk(&folder);
+        }
         self.rebuild();
     }
 
-    /// Reads the open folders from disk again, while every file is shown.
-    pub fn reread(&mut self) {
-        if self.all {
-            self.rebuild();
-        }
+    /// Reads what `folder` holds on disk, in place of what was read of it before.
+    fn read_disk(&mut self, folder: &str) {
+        let entries = read_folder(&self.root, folder).collect();
+        self.on_disk.insert(folder.to_owned(), entries);
     }
 
     /// Whether the files are shown in their folders, rather than in one list.
@@ -295,11 +319,12 @@ impl FileTree {
         !self.all && (!self.folders || !self.search.is_empty())
     }
 
-    /// Appends the rows of what `folder` holds on disk and the changes in it that are not there,
-    /// and of the open folders among them, depth first.
+    /// Appends the rows of what `folder` held on disk when last read and the changes in it that
+    /// are not there, and of the open folders among them, depth first.
     fn push_disk_rows(&self, folder: &str, depth: usize, rows: &mut Vec<TreeRow>) {
-        let mut entries: BTreeSet<Entry> = read_folder(&self.root, folder).collect();
-        entries.extend(self.changed.get(folder).into_iter().flatten().cloned());
+        let read = self.on_disk.get(folder).into_iter().flatten();
+        let changed = self.changed.get(folder).into_iter().flatten();
+        let entries: BTreeSet<&Entry> = read.chain(changed).collect();
         for entry in entries {
             let path = join(folder, &entry.name);
             let expanded = !entry.is_file && self.opened.contains(&path);
@@ -396,8 +421,8 @@ fn add_change(changed: &mut HashMap<String, BTreeSet<Entry>>, path: &str, folder
 
 /// The entries of `folder`, from the working tree's `root`, leaving out Lore's own data. A folder
 /// that can't be read has none, and names that aren't UTF-8 are left out.
-// ponytail: reads the open folders on the UI thread at each status; move to a thread if folders
-// of hundreds of thousands of files or slow network drives stall the window.
+// ponytail: reads the open folders on the UI thread when opened, at a focus and after a write;
+// move to a thread if folders of hundreds of thousands of files or slow network drives stall it.
 fn read_folder(root: &Path, folder: &str) -> impl Iterator<Item = Entry> {
     let dir = std::fs::read_dir(root.join(folder)).into_iter().flatten();
     let at_root = folder.is_empty();

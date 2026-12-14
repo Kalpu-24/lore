@@ -414,3 +414,16 @@ fn ignore_rules_are_appended_from_the_root_and_escaped() {
         "/local.log\n"
     );
 }
+
+#[test]
+fn all_files_read_the_disk_when_asked_and_not_at_each_status() {
+    let dir = working_tree();
+    let mut tree = FileTree::default();
+    tree.open(dir.path().to_str().unwrap());
+    tree.set_all(true);
+    std::fs::write(dir.child("new.txt"), b"text").unwrap();
+    tree.set_changes(&changes());
+    assert!(!shown(&tree).contains(&"new.txt"));
+    tree.reread();
+    assert!(shown(&tree).contains(&"new.txt"));
+}

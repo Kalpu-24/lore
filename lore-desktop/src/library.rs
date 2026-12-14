@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! What the client knows across its tabs: the repositories opened before, and the servers added
-//! as remotes. Both are kept in the per-user storage with the open tabs.
+//! What the client knows across its instances: the repositories opened before, the servers added
+//! as remotes, and the repositories whose automatic sync is paused. All are kept in the per-user
+//! storage with the open instances.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// How many repositories the home page lists as opened before.
@@ -19,14 +21,30 @@ pub struct Remote {
     pub url: String,
 }
 
-/// The repositories opened before, newest first, and the remotes.
+/// The repositories opened before, newest first, the remotes, and the repositories that sync
+/// only when asked.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Library {
     pub recent: Vec<String>,
     pub remotes: Vec<Remote>,
+    /// The paths of the instances whose automatic sync is paused; the others sync on their own.
+    pub paused: BTreeSet<String>,
 }
 
 impl Library {
+    /// Whether the automatic sync of the instance at `path`, however it is written, is paused.
+    pub fn is_paused(&self, path: &str) -> bool {
+        self.paused.iter().any(|paused| same_path(paused, path))
+    }
+
+    /// Pauses the automatic sync of the instance at `path` where `paused`, or resumes it.
+    pub fn set_paused(&mut self, path: &str, paused: bool) {
+        self.paused.retain(|other| !same_path(other, path));
+        if paused {
+            self.paused.insert(path.to_owned());
+        }
+    }
+
     /// Notes `path` as the repository opened last.
     pub fn opened(&mut self, path: &str) {
         self.recent.retain(|recent| recent != path);
@@ -67,6 +85,7 @@ impl Library {
                 .into_iter()
                 .map(|(name, url)| Remote { name, url })
                 .collect(),
+            paused: BTreeSet::new(),
         }
     }
 }
@@ -122,7 +141,7 @@ pub fn folder_name(path: &str) -> &str {
 }
 
 /// Whether paths `a` and `b` name the same folder, whatever separators end them, and on Windows
-/// whichever separators and case they use.
+/// whichever separators and ASCII case they use.
 pub fn same_path(a: &str, b: &str) -> bool {
     let (a, b) = (
         a.trim_end_matches(['/', '\\']),
